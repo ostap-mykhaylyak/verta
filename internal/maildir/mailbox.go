@@ -22,6 +22,32 @@ import (
 //	<uid> <basename>
 const uidListFile = "verta-uidlist"
 
+// uidLockFile serializes UID assignment in a folder. Refresh reads the
+// list, assigns UIDs to new messages and writes it back: without the
+// lock, two sessions on the same mailbox (two IMAP clients, or two
+// verta processes over shared storage) could both hand out the same
+// UID, or one could overwrite the other's assignments, and a client
+// would then show one message's flags or body under another. The lock
+// is a separate file so the list itself can still be replaced
+// atomically by rename.
+const uidLockFile = "verta-uidlist.lock"
+
+// lockUIDs takes the folder's UID lock and returns its release.
+func lockUIDs(dir string) (func(), error) {
+	f, err := os.OpenFile(filepath.Join(dir, uidLockFile), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := lockFile(f); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return func() {
+		unlockFile(f)
+		f.Close()
+	}, nil
+}
+
 // Folder names of the Maildir++ layout. INBOX is the maildir root;
 // every other folder is a "." prefixed subdirectory of it.
 const (
@@ -169,6 +195,15 @@ func (mb *Mailbox) BySeq(seq uint32) *Message {
 // messages, persisting the UID list.
 func (mb *Mailbox) Refresh() error {
 	dir := folderDir(mb.root, mb.folder)
+
+	// Read, assign and write under one lock: the directory listing must
+	// also happen inside it, or a session could prune or renumber
+	// messages another session has just numbered.
+	unlock, err := lockUIDs(dir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	uids, validity, next, err := mb.readUIDList()
 	if err != nil {
@@ -333,11 +368,21 @@ func (mb *Mailbox) writeUIDList(uids map[string]uint32, validity, next uint32) e
 		fmt.Fprintf(&b, "%d %s\n", e.uid, e.base)
 	}
 
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(b.String()), 0o600); err != nil {
+	// A unique temporary name: the lock already serializes writers, but
+	// a fixed name would still collide with a crashed writer's leftover.
+	f, err := os.CreateTemp(dir, uidListFile+".tmp*")
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	tmp := f.Name()
+	_, err = f.WriteString(b.String())
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
 		os.Remove(tmp)
 		return err
 	}

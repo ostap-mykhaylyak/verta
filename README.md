@@ -1027,6 +1027,13 @@ inbound mail stays traceable.
 Storage works with an internal Maildir, an LXD bind mount or a ZFS
 dataset; point the mailbox paths wherever the volume is mounted.
 
+IMAP UIDs are assigned under a per-folder file lock
+(`verta-uidlist.lock`, flock on Linux), so concurrent sessions on one
+mailbox, or another process sharing the storage, never hand out the
+same UID twice. That makes one folder safe to share; it does not make
+two verta instances interchangeable (queue and limits are per
+instance).
+
 Verify the whole thing with `verta --container-check`.
 
 **Close port 25 to the other containers.** On a host shared with
