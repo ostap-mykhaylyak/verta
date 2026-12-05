@@ -781,6 +781,7 @@ func runDaemon(cfgPath, pidfile, sockPath string) (err error) {
 			}
 			return out
 		},
+		MaySendAs: func(user, addr string) bool { return mgr.Get().MaySendAs(user, addr) },
 		MaySend: func(user, domain string) (bool, string) {
 			if rep == nil {
 				return true, ""

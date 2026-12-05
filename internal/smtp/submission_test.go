@@ -51,6 +51,12 @@ func submissionServer(t *testing.T, mailRoot string, mutate func(*Settings)) (ad
 // to w (nil: errors only, to stderr).
 func submissionServerLog(t *testing.T, mailRoot string, mutate func(*Settings), w io.Writer) (addr string, enq *enqueueLog) {
 	t.Helper()
+	return submissionServerWith(t, mailRoot, mutate, nil, w)
+}
+
+// submissionServerWith also lets the test adjust the backend.
+func submissionServerWith(t *testing.T, mailRoot string, mutate func(*Settings), mutBackend func(*Backend), w io.Writer) (addr string, enq *enqueueLog) {
+	t.Helper()
 	hash, err := auth.HashArgon2id("pw")
 	if err != nil {
 		t.Fatal(err)
@@ -83,6 +89,9 @@ func submissionServerLog(t *testing.T, mailRoot string, mutate func(*Settings), 
 			enq.add(rcpt)
 			return "q-" + rcpt, nil
 		},
+	}
+	if mutBackend != nil {
+		mutBackend(&backend)
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
 	if w != nil {

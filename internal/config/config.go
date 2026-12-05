@@ -442,6 +442,9 @@ type Storage struct {
 	// PasswordHash authenticates the bound account for submission
 	// (argon2id or bcrypt). Empty means the account cannot submit.
 	PasswordHash string `yaml:"password_hash"`
+	// SendAs lists the other addresses the bound account may send as
+	// (see User.SendAs).
+	SendAs Targets `yaml:"send_as"`
 }
 
 // HomeDir returns the account home directory, defaulting to
@@ -490,6 +493,11 @@ type User struct {
 	// Quota is this mailbox's disk limit ("2G", "500M"; empty =
 	// unlimited). It applies on top of the domain quota.
 	Quota string `yaml:"quota"`
+	// SendAs lists the other addresses this user may send as, in the
+	// envelope and in the From header: "info@example.com", a bare local
+	// part ("info", same domain) or "@example.com" for the whole domain.
+	// Only hosted domains. The user's own address is always allowed.
+	SendAs Targets `yaml:"send_as"`
 }
 
 // QuotaBytes parses the mailbox quota, returning 0 (unlimited) when it is
@@ -934,6 +942,9 @@ func (c *Config) validate() error {
 		if u.PasswordHash != "" && !knownHash(u.PasswordHash) {
 			return fmt.Errorf("user %s: password_hash: unknown format (argon2id or bcrypt required, never cleartext)", u.Email)
 		}
+	}
+	if err := c.validateSendAs(); err != nil {
+		return err
 	}
 
 	// --- api ---

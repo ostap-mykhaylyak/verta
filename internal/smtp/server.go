@@ -130,6 +130,11 @@ type Backend struct {
 	// Sign adds the DKIM signature for the sender domain on
 	// submission. Nil (or a domain without a key) sends unsigned.
 	Sign func(fromDomain string, msg []byte) ([]byte, error)
+	// MaySendAs reports whether the authenticated user may use addr as
+	// a sender, in MAIL FROM and in the From header (its own address,
+	// or one granted by send_as). Nil allows only the user's own
+	// address.
+	MaySendAs func(user, addr string) bool
 	// MaySend gates outbound submission on the sender's reputation
 	// and warm-up allowance. It returns a reason when sending is
 	// refused. Nil disables the check.

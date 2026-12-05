@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/mail"
 	"net/textproto"
 	"strings"
 	"time"
@@ -354,14 +355,14 @@ func (s *session) cmdMail(arg string) {
 		return
 	}
 	addr = strings.ToLower(addr)
-	// Submission: the sender identity is the authenticated user, not
-	// whatever the client claims. Spoofed From at the envelope level
-	// is refused and logged.
-	if set.Mode == ModeSubmission && addr != s.authed {
+	// Submission: the sender identity is the authenticated user (or an
+	// address granted to it by send_as), not whatever the client
+	// claims. A spoofed envelope sender is refused and logged.
+	if set.Mode == ModeSubmission && !s.maySendAs(addr) {
 		s.log.Warn("sender spoof rejected",
 			"event", "sender_mismatch", "protocol", "smtp", "ip", s.ip,
-			"user", s.authed, "claimed", addr, "action", "reject")
-		s.reply("553 5.7.1 sender address must be the authenticated user")
+			"user", s.authed, "claimed", addr, "where", "envelope", "action", "reject")
+		s.reply("553 5.7.1 sender address not allowed for the authenticated user")
 		return
 	}
 	// addr may be empty on port 25: the null reverse-path of bounces.
@@ -528,6 +529,29 @@ func (s *session) cmdData() (quit bool) {
 	spam := false
 	var authResults []byte
 
+	// Submission: the From header is what the recipient sees, so it
+	// must name the user too (or a send_as address). Checking only
+	// the envelope would let any account write "From: director@" on
+	// its mail. A message without From (a script) gets the
+	// authenticated user's address, as Postfix and sendmail do.
+	var headerFrom []string
+	if set.Mode == ModeSubmission {
+		var bad string
+		headerFrom, bad = s.checkHeaderFrom(body)
+		if bad == missingFrom {
+			body = append([]byte("From: <"+s.authed+">\r\n"), body...)
+			headerFrom, bad = []string{s.authed}, ""
+		}
+		if bad != "" {
+			s.log.Warn("sender spoof rejected",
+				"event", "sender_mismatch", "protocol", "smtp", "ip", s.ip,
+				"user", s.authed, "claimed", bad, "where", "header", "action", "reject")
+			s.resetTransaction()
+			s.reply("550 5.7.1 From header address not allowed for the authenticated user")
+			return false
+		}
+	}
+
 	// Inbound authentication pipeline: SPF/DKIM/DMARC on the raw
 	// message, before any locally added header (DKIM verification
 	// must see the message exactly as the signer's MTA sent it).
@@ -554,10 +578,16 @@ func (s *session) cmdData() (quit bool) {
 
 	msg := s.assemble(body, authResults)
 
-	// Submission: DKIM-sign with the sender domain's key, when one
-	// exists. Signing failures are logged but do not block the mail.
+	// Submission: DKIM-sign with the key of the From header's domain,
+	// when one exists: DMARC aligns the signature with the visible
+	// From, which send_as may put in a different domain than the
+	// envelope. Signing failures are logged but do not block the mail.
 	if set.Mode == ModeSubmission && s.srv.backend.Sign != nil {
-		if _, domain, ok := splitAddr(s.from); ok {
+		signer := s.from
+		if len(headerFrom) > 0 {
+			signer = headerFrom[0]
+		}
+		if _, domain, ok := splitAddr(signer); ok {
 			if signed, err := s.srv.backend.Sign(domain, msg); err == nil {
 				msg = signed
 			} else {
@@ -822,4 +852,43 @@ func ensureCRLF(data []byte) []byte {
 		out = append(out, data[i])
 	}
 	return out
+}
+
+// maySendAs applies the backend's send_as policy for the authenticated
+// user; without one, only the user's own address is allowed.
+func (s *session) maySendAs(addr string) bool {
+	if addr == s.authed {
+		return true
+	}
+	if f := s.srv.backend.MaySendAs; f != nil {
+		return f(s.authed, addr)
+	}
+	return false
+}
+
+// missingFrom is checkHeaderFrom's answer for a message with no From
+// header at all.
+const missingFrom = "<missing>"
+
+// checkHeaderFrom reads the From header of a submitted message and
+// returns its addresses, or the first one the user may not use. A From
+// that does not parse is refused (returned as bad); a message with no
+// From at all returns missingFrom.
+func (s *session) checkHeaderFrom(body []byte) (addrs []string, bad string) {
+	raw := mailhdr.Get(body, "From")
+	if raw == "" {
+		return nil, missingFrom
+	}
+	list, err := mail.ParseAddressList(raw)
+	if err != nil || len(list) == 0 {
+		return nil, raw
+	}
+	for _, a := range list {
+		addr := strings.ToLower(a.Address)
+		if !s.maySendAs(addr) {
+			return nil, addr
+		}
+		addrs = append(addrs, addr)
+	}
+	return addrs, ""
 }

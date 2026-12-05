@@ -153,8 +153,12 @@ port, authenticated with a mailbox of the site's domain:
 | Port | `587`, STARTTLS |
 | User / password | a mailbox of the site's domain |
 
-The From address must belong to the authenticated user or its domain
-(verta refuses a mismatch with `sender_mismatch`).
+The sender, both `MAIL FROM` and the `From` header, must be the
+authenticated mailbox itself, or an address granted to it with
+`send_as` (see "Authentication and submission" in the README). A site
+that sends as `noreply@` therefore needs either its own `noreply@`
+mailbox or `send_as: [noreply]` on the mailbox it logs in with; verta
+refuses anything else with `sender_mismatch`.
 
 Before enabling the guard on a busy host, run the check in step 2 for a
 day with only the `log` rule (comment out the `reject` line): the

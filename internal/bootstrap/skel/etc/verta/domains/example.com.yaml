@@ -71,6 +71,11 @@ users:
     # kept by default; set keep_local: false to forward only. External
     # targets go out through SRS so they pass SPF at the destination.
     # forward_to: [backup@gmail.com]
+
+    # Other addresses this user may send as (envelope and From header).
+    # A bare local part means this domain; "@example.org" any address of
+    # that domain. Only domains hosted here.
+    # send_as: [info, sales@example.com]
     # keep_local: true
 
     # Delivery filters, evaluated in order. Conditions (from/to/subject/
