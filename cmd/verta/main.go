@@ -508,6 +508,7 @@ func runDaemon(cfgPath, pidfile, sockPath string) (err error) {
 	}
 	sched := queue.NewScheduler(q, transport, bounceFn, cfg.Queue.MaxAttempts, logs.Service)
 	sched.SetCounters(counters)
+	sched.SetDeliveryLog(logs.Delivery)
 	// Outbound source selection: per-mailbox / per-domain pins, then the
 	// rotation pool.
 	if sel := egressSelector(cfg, logs.Service); sel != nil {

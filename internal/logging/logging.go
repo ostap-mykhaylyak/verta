@@ -59,13 +59,16 @@ func (r *reopenFile) Close() error {
 
 // Logs bundles the log streams of the daemon.
 type Logs struct {
-	// Service is the daemon lifecycle and security stream.
+	// Service is the daemon lifecycle and security stream (verta.log).
 	Service *slog.Logger
+	// Delivery is the outbound mail log (delivery.log): one line per
+	// delivery attempt outcome, with the destination server's reply.
+	Delivery *slog.Logger
 
-	svc *reopenFile
+	files []*reopenFile
 }
 
-// Open creates dir if needed and opens the service stream inside it.
+// Open creates dir if needed and opens the streams inside it.
 func Open(dir string) (*Logs, error) {
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return nil, err
@@ -74,29 +77,44 @@ func Open(dir string) (*Logs, error) {
 	if err != nil {
 		return nil, err
 	}
+	dlv, err := openFile(filepath.Join(dir, "delivery.log"))
+	if err != nil {
+		svc.Close()
+		return nil, err
+	}
 	return &Logs{
-		Service: slog.New(slog.NewJSONHandler(svc, nil)),
-		svc:     svc,
+		Service:  slog.New(slog.NewJSONHandler(svc, nil)),
+		Delivery: slog.New(slog.NewJSONHandler(dlv, nil)),
+		files:    []*reopenFile{svc, dlv},
 	}, nil
 }
 
-// OpenWriter builds Logs on an arbitrary writer (tests, foreground).
+// OpenWriter builds Logs on an arbitrary writer (tests, foreground):
+// every stream goes to w.
 func OpenWriter(w io.Writer) *Logs {
-	return &Logs{Service: slog.New(slog.NewJSONHandler(w, nil))}
+	l := slog.New(slog.NewJSONHandler(w, nil))
+	return &Logs{Service: l, Delivery: l}
 }
 
 // Reopen closes and reopens every file stream (logrotate via SIGHUP).
+// Every file is attempted; the first error is returned.
 func (l *Logs) Reopen() error {
-	if l.svc == nil {
-		return nil
+	var first error
+	for _, f := range l.files {
+		if err := f.Reopen(); err != nil && first == nil {
+			first = err
+		}
 	}
-	return l.svc.Reopen()
+	return first
 }
 
 // Close closes every file stream.
 func (l *Logs) Close() error {
-	if l.svc == nil {
-		return nil
+	var first error
+	for _, f := range l.files {
+		if err := f.Close(); err != nil && first == nil {
+			first = err
+		}
 	}
-	return l.svc.Close()
+	return first
 }

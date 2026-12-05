@@ -14,11 +14,11 @@ type recTransport struct {
 	delivered []string
 }
 
-func (r *recTransport) Deliver(e *Envelope, bind, helo string) error {
+func (r *recTransport) Deliver(e *Envelope, bind, helo string) (Reply, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.delivered = append(r.delivered, e.Rcpt)
-	return nil
+	return Reply{}, nil
 }
 
 func (r *recTransport) count() int {

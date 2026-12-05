@@ -36,6 +36,28 @@ func TestOpenWritesJSON(t *testing.T) {
 	}
 }
 
+// Delivery events go to their own file, and nowhere else.
+func TestDeliveryStreamIsSeparate(t *testing.T) {
+	dir := t.TempDir()
+	logs, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs.Service.Info("starting")
+	logs.Delivery.Info("message delivered", "event", "message_out", "reply_code", 250)
+	if err := logs.Close(); err != nil {
+		t.Fatal(err)
+	}
+	svc, _ := os.ReadFile(filepath.Join(dir, "verta.log"))
+	dlv, _ := os.ReadFile(filepath.Join(dir, "delivery.log"))
+	if strings.Contains(string(svc), "message_out") {
+		t.Errorf("delivery event leaked into verta.log: %s", svc)
+	}
+	if !strings.Contains(string(dlv), `"event":"message_out"`) || strings.Contains(string(dlv), "starting") {
+		t.Errorf("delivery.log should hold only delivery events: %s", dlv)
+	}
+}
+
 func TestReopenAfterRotation(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("logrotate-style rename of an open file is not possible on windows")
@@ -47,27 +69,40 @@ func TestReopenAfterRotation(t *testing.T) {
 	}
 	defer logs.Close()
 
-	path := filepath.Join(dir, "verta.log")
-	logs.Service.Info("before rotation")
+	streams := map[string]func(string){
+		"verta.log":    func(m string) { logs.Service.Info(m) },
+		"delivery.log": func(m string) { logs.Delivery.Info(m) },
+	}
+	for _, write := range streams {
+		write("before rotation")
+	}
 
-	// Simulate logrotate: move the file away, then SIGHUP -> Reopen.
-	if err := os.Rename(path, path+".1"); err != nil {
-		t.Fatal(err)
+	// Simulate logrotate: move the files away, then SIGHUP -> Reopen.
+	for name := range streams {
+		path := filepath.Join(dir, name)
+		if err := os.Rename(path, path+".1"); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := logs.Reopen(); err != nil {
 		t.Fatal(err)
 	}
-	logs.Service.Info("after rotation")
+	for _, write := range streams {
+		write("after rotation")
+	}
 
-	b, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(b), "after rotation") {
-		t.Errorf("new file missing post-rotation line: %s", b)
-	}
-	old, _ := os.ReadFile(path + ".1")
-	if !strings.Contains(string(old), "before rotation") {
-		t.Errorf("rotated file missing pre-rotation line: %s", old)
+	for name := range streams {
+		path := filepath.Join(dir, name)
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(b), "after rotation") {
+			t.Errorf("%s: new file missing post-rotation line: %s", name, b)
+		}
+		old, _ := os.ReadFile(path + ".1")
+		if !strings.Contains(string(old), "before rotation") {
+			t.Errorf("%s: rotated file missing pre-rotation line: %s", name, old)
+		}
 	}
 }

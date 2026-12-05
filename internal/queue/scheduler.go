@@ -21,11 +21,23 @@ func (e *PermanentError) Error() string {
 	return fmt.Sprintf("permanent failure %d: %s", e.Code, e.Msg)
 }
 
+// Reply is what the destination said about one delivery attempt: the
+// MX that answered and its final SMTP reply. Code is 0 when no reply
+// was read (DNS failure, refused connection, timeout).
+type Reply struct {
+	MX   string // MX host name tried
+	IP   string // its address, once connected
+	TLS  bool   // STARTTLS was negotiated
+	Code int    // SMTP reply code
+	Text string // reply text as sent, e.g. "2.0.0 Ok: queued as 4Xyz"
+}
+
 // Transport delivers one envelope to its destination from the given
-// source (bind IP and EHLO name, empty for the defaults). A nil return
+// source (bind IP and EHLO name, empty for the defaults). A nil error
 // means delivered; a *PermanentError bounces; anything else retries.
+// The Reply is filled as far as the attempt got, success or not.
 type Transport interface {
-	Deliver(e *Envelope, bind, helo string) error
+	Deliver(e *Envelope, bind, helo string) (Reply, error)
 }
 
 // Counters is the subset of stats the scheduler updates. A nil
@@ -44,11 +56,43 @@ type Scheduler struct {
 	t           Transport
 	bounce      func(e *Envelope, reason string)
 	log         *slog.Logger
+	dlog        *slog.Logger
 	maxAttempts int
 	interval    time.Duration
 	counters    Counters
 	throttle    *pace.Throttle
 	egress      func(from, dest string) (bind, helo string)
+}
+
+// SetDeliveryLog sends the per-message delivery events (delivered,
+// deferred, bounced, paced) to their own stream. nil keeps them on the
+// service log.
+func (s *Scheduler) SetDeliveryLog(l *slog.Logger) { s.dlog = l }
+
+func (s *Scheduler) deliveryLog() *slog.Logger {
+	if s.dlog != nil {
+		return s.dlog
+	}
+	return s.log
+}
+
+// replyAttrs renders a Reply as log attributes, omitting what the
+// attempt never reached.
+func replyAttrs(bind string, r Reply) []any {
+	var a []any
+	if bind != "" {
+		a = append(a, "source_ip", bind)
+	}
+	if r.MX != "" {
+		a = append(a, "mx", r.MX)
+	}
+	if r.IP != "" {
+		a = append(a, "mx_ip", r.IP, "tls", r.TLS)
+	}
+	if r.Code != 0 {
+		a = append(a, "reply_code", r.Code, "reply", r.Text)
+	}
+	return a
 }
 
 // SetCounters wires the status counters.
@@ -154,20 +198,22 @@ func (s *Scheduler) attempt(e *Envelope, now time.Time) {
 			if uerr := s.q.Update(e); uerr != nil {
 				s.log.Error("queue update failed", "queue_id", e.ID, "error", uerr.Error())
 			}
-			s.log.Info("delivery paced",
+			s.deliveryLog().Info("delivery paced",
 				"event", "throttle", "protocol", "smtp",
 				"queue_id", e.ID, "from", e.From, "domain", e.Domain, "next", e.NextAttempt)
 			return
 		}
 	}
 
-	err := s.t.Deliver(e, bind, helo)
+	reply, err := s.t.Deliver(e, bind, helo)
+	ra := replyAttrs(bind, reply)
+	dl := s.deliveryLog()
 	if err == nil {
 		s.countDelivered()
-		s.log.Info("message delivered",
+		dl.Info("message delivered", append([]any{
 			"event", "message_out", "protocol", "smtp",
 			"queue_id", e.ID, "from", e.From, "rcpt", e.Rcpt,
-			"attempts", e.Attempts+1)
+			"attempts", e.Attempts + 1}, ra...)...)
 		s.q.Remove(e)
 		return
 	}
@@ -175,9 +221,10 @@ func (s *Scheduler) attempt(e *Envelope, now time.Time) {
 	var perm *PermanentError
 	if errors.As(err, &perm) {
 		s.countBounced()
-		s.log.Warn("delivery failed permanently",
+		dl.Warn("delivery failed permanently", append([]any{
 			"event", "bounce", "protocol", "smtp",
-			"queue_id", e.ID, "rcpt", e.Rcpt, "error", err.Error())
+			"queue_id", e.ID, "from", e.From, "rcpt", e.Rcpt,
+			"attempts", e.Attempts + 1, "error", err.Error()}, ra...)...)
 		s.bounce(e, err.Error())
 		s.q.Remove(e)
 		return
@@ -187,10 +234,10 @@ func (s *Scheduler) attempt(e *Envelope, now time.Time) {
 	e.LastError = err.Error()
 	if e.Attempts >= s.maxAttempts {
 		s.countBounced()
-		s.log.Warn("delivery retries exhausted",
+		dl.Warn("delivery retries exhausted", append([]any{
 			"event", "bounce", "protocol", "smtp",
-			"queue_id", e.ID, "rcpt", e.Rcpt,
-			"attempts", e.Attempts, "error", err.Error())
+			"queue_id", e.ID, "from", e.From, "rcpt", e.Rcpt,
+			"attempts", e.Attempts, "error", err.Error()}, ra...)...)
 		s.bounce(e, fmt.Sprintf("giving up after %d attempts; last error: %v", e.Attempts, err))
 		s.q.Remove(e)
 		return
@@ -200,10 +247,10 @@ func (s *Scheduler) attempt(e *Envelope, now time.Time) {
 		s.log.Error("queue update failed", "queue_id", e.ID, "error", uerr.Error())
 	}
 	s.countDeferred()
-	s.log.Info("delivery deferred",
+	dl.Info("delivery deferred", append([]any{
 		"event", "defer", "protocol", "smtp",
-		"queue_id", e.ID, "rcpt", e.Rcpt,
-		"attempts", e.Attempts, "next", e.NextAttempt, "error", err.Error())
+		"queue_id", e.ID, "from", e.From, "rcpt", e.Rcpt,
+		"attempts", e.Attempts, "next", e.NextAttempt, "error", err.Error()}, ra...)...)
 }
 
 // backoff returns the exponential retry delay: 1, 2, 4, 8... minutes,

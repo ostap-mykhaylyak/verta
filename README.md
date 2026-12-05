@@ -1056,6 +1056,22 @@ Security-relevant events carry a stable `event` field:
 `policy_reject`, `policy_quarantine`, `spam_score`, `mail_auth`,
 `message_in`, `message_submitted`, `message_out`, `bounce`.
 
+Two files live in that directory:
+
+- `verta.log`: service lifecycle and security events.
+- `delivery.log`: one line per outbound delivery outcome
+  (`message_out`, `defer`, `bounce`, `throttle`), with the MX tried,
+  its address, whether STARTTLS was used and the destination server's
+  own reply:
+
+```json
+{"time":"2026-12-05T09:12:44Z","level":"INFO","msg":"message delivered",
+ "event":"message_out","protocol":"smtp","queue_id":"…",
+ "from":"info@example.it","rcpt":"someone@example.org","attempts":1,
+ "mx":"mx1.example.org","mx_ip":"192.0.2.25","tls":true,
+ "reply_code":250,"reply":"2.0.0 Ok: queued as 4Xyz"}
+```
+
 Rotation is delegated to logrotate; `SIGHUP` reopens the files.
 
 ---

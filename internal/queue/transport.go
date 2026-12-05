@@ -70,30 +70,34 @@ func trimDot(h string) string {
 
 // Deliver implements Transport: try each MX in order, from the given
 // source (bind IP and EHLO name), stopping at the first success or
-// permanent refusal.
-func (t *SMTPTransport) Deliver(e *Envelope, bind, helo string) error {
+// permanent refusal. The Reply is the answer of the last host tried.
+func (t *SMTPTransport) Deliver(e *Envelope, bind, helo string) (Reply, error) {
 	hosts, err := t.mxHosts(e.Domain)
 	if err != nil {
-		return fmt.Errorf("mx lookup %s: %w", e.Domain, err)
+		return Reply{}, fmt.Errorf("mx lookup %s: %w", e.Domain, err)
 	}
+	var last Reply
 	var lastErr error = fmt.Errorf("no MX hosts for %s", e.Domain)
 	for _, h := range hosts {
-		err := t.trySend(h, e, bind, helo)
+		r, err := t.trySend(h, e, bind, helo)
 		if err == nil {
-			return nil
+			return r, nil
 		}
 		var perm *PermanentError
 		if errors.As(err, &perm) {
-			return err // definitive answer from the responsible MX
+			return r, err // definitive answer from the responsible MX
 		}
-		lastErr = err
+		last, lastErr = r, err
 	}
-	return lastErr
+	return last, lastErr
 }
 
 // trySend runs one SMTP transaction against one host, binding bind (when
-// set) and announcing helo (or the default hostname).
-func (t *SMTPTransport) trySend(host string, e *Envelope, bind, helo string) error {
+// set) and announcing helo (or the default hostname). The returned Reply
+// carries the host and, when the server answered, its final reply: the
+// acceptance after DATA, or the reply that refused the transaction.
+func (t *SMTPTransport) trySend(host string, e *Envelope, bind, helo string) (Reply, error) {
+	r := Reply{MX: host}
 	ehlo := t.Hostname
 	if helo != "" {
 		ehlo = helo
@@ -107,42 +111,79 @@ func (t *SMTPTransport) trySend(host string, e *Envelope, bind, helo string) err
 
 	conn, err := dialer.Dial("tcp", net.JoinHostPort(host, fmt.Sprint(t.port())))
 	if err != nil {
-		return err
+		return r, err
+	}
+	if a, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
+		r.IP = a.IP.String()
 	}
 	conn.SetDeadline(time.Now().Add(t.timeout()))
+
+	// fail records the server's reply (when the error is one) and maps
+	// it to permanent/transient.
+	fail := func(err error) (Reply, error) {
+		var tperr *textproto.Error
+		if errors.As(err, &tperr) {
+			r.Code, r.Text = tperr.Code, tperr.Msg
+		}
+		return r, classify(err)
+	}
 
 	c, err := smtp.NewClient(conn, host)
 	if err != nil {
 		conn.Close()
-		return classify(err)
+		return fail(err)
 	}
 	defer c.Close()
 
 	if err := c.Hello(ehlo); err != nil {
-		return classify(err)
+		return fail(err)
 	}
 	if ok, _ := c.Extension("STARTTLS"); ok {
 		if err := c.StartTLS(&stdtls.Config{ServerName: host, InsecureSkipVerify: true}); err != nil {
-			return classify(err)
+			return fail(err)
 		}
+		r.TLS = true
 	}
 	if err := c.Mail(e.From); err != nil {
-		return classify(err)
+		return fail(err)
 	}
 	if err := c.Rcpt(e.Rcpt); err != nil {
-		return classify(err)
+		return fail(err)
 	}
-	w, err := c.Data()
+	code, text, err := sendData(c, e.Data)
 	if err != nil {
-		return classify(err)
+		return fail(err)
 	}
-	if _, err := w.Write(e.Data); err != nil {
-		return classify(err)
+	r.Code, r.Text = code, text
+	// The message is accepted once DATA is answered 250: a failed QUIT
+	// must not turn it into a retry, which would deliver it twice.
+	c.Quit()
+	return r, nil
+}
+
+// sendData runs the DATA phase like smtp.Client.Data, but keeps the
+// server's final reply (net/smtp discards it), which typically carries
+// the remote queue ID: "250 2.0.0 Ok: queued as 4Xyz".
+func sendData(c *smtp.Client, body []byte) (int, string, error) {
+	id, err := c.Text.Cmd("DATA")
+	if err != nil {
+		return 0, "", err
+	}
+	c.Text.StartResponse(id)
+	_, _, err = c.Text.ReadResponse(354)
+	c.Text.EndResponse(id)
+	if err != nil {
+		return 0, "", err
+	}
+	w := c.Text.DotWriter()
+	if _, err := w.Write(body); err != nil {
+		w.Close()
+		return 0, "", err
 	}
 	if err := w.Close(); err != nil {
-		return classify(err)
+		return 0, "", err
 	}
-	return c.Quit()
+	return c.Text.ReadResponse(250)
 }
 
 // classify maps SMTP protocol errors: 5xx replies become permanent,

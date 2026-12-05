@@ -69,9 +69,9 @@ type fakeTransport struct {
 	calls   []string
 }
 
-func (f *fakeTransport) Deliver(e *Envelope, bind, helo string) error {
+func (f *fakeTransport) Deliver(e *Envelope, bind, helo string) (Reply, error) {
 	f.calls = append(f.calls, e.Rcpt)
-	return f.outcome[e.Rcpt]
+	return Reply{}, f.outcome[e.Rcpt]
 }
 
 func TestSchedulerSuccessRemoves(t *testing.T) {

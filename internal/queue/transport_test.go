@@ -1,6 +1,8 @@
 package queue
 
 import (
+	"bytes"
+	"encoding/json"
 	"log/slog"
 	"net"
 	"os"
@@ -60,10 +62,22 @@ func TestTransportDeliversToRealServer(t *testing.T) {
 		Timeout:  5 * time.Second,
 	}
 	s := NewScheduler(q, tr, func(e *Envelope, r string) { t.Errorf("unexpected bounce: %s", r) }, 3, quietLog())
+	var dlog bytes.Buffer
+	s.SetDeliveryLog(slog.New(slog.NewJSONHandler(&dlog, nil)))
 	s.Process(time.Now())
 
 	if q.Size() != 0 {
 		t.Fatal("envelope should be delivered and removed")
+	}
+	// The delivery log must carry the destination's own acceptance,
+	// not just "delivered".
+	rec := lastRecord(t, &dlog)
+	if rec["event"] != "message_out" || rec["rcpt"] != "friend@remote.org" ||
+		rec["mx"] != "127.0.0.1" || rec["mx_ip"] != "127.0.0.1" {
+		t.Errorf("unexpected delivery record: %v", rec)
+	}
+	if rec["reply_code"] != float64(250) || !strings.Contains(rec["reply"].(string), "accepted for delivery") {
+		t.Errorf("delivery record should carry the remote 250 reply: %v", rec)
 	}
 	ents, err := os.ReadDir(filepath.Join(root, "friend", "new"))
 	if err != nil || len(ents) != 1 {
@@ -161,14 +175,31 @@ func TestTransportPermanentFromServer(t *testing.T) {
 			t.Errorf("reason should carry the 550: %q", r)
 		}
 	}, 3, quietLog())
+	var dlog bytes.Buffer
+	s.SetDeliveryLog(slog.New(slog.NewJSONHandler(&dlog, nil)))
 	s.Process(time.Now())
 
 	if !bounced {
 		t.Fatal("want immediate bounce on 550")
 	}
+	rec := lastRecord(t, &dlog)
+	if rec["event"] != "bounce" || rec["reply_code"] != float64(550) || rec["reply"] == "" {
+		t.Errorf("bounce record should carry the remote 550 reply: %v", rec)
+	}
 	if q.Size() != 0 {
 		t.Error("bounced envelope must be removed")
 	}
+}
+
+// lastRecord decodes the last JSON line written to buf.
+func lastRecord(t *testing.T, buf *bytes.Buffer) map[string]any {
+	t.Helper()
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	var rec map[string]any
+	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &rec); err != nil {
+		t.Fatalf("delivery log line is not JSON: %v\n%s", err, buf)
+	}
+	return rec
 }
 
 func quietLog() *slog.Logger {
