@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ostap-mykhaylyak/verta/internal/mailhdr"
 	"github.com/ostap-mykhaylyak/verta/internal/storage"
 )
 
@@ -30,6 +31,7 @@ type Envelope struct {
 	NextAttempt time.Time `json:"next_attempt"`
 	Created     time.Time `json:"created"`
 	LastError   string    `json:"last_error,omitempty"`
+	MessageID   string    `json:"message_id,omitempty"` // for the logs
 	Data        []byte    `json:"data"`
 }
 
@@ -46,11 +48,12 @@ func Open(dir string) (*Queue, error) {
 	return &Queue{dir: dir}, nil
 }
 
-// Enqueue stores one message for one recipient, due immediately.
-func (q *Queue) Enqueue(from, rcpt string, data []byte) error {
+// Enqueue stores one message for one recipient, due immediately, and
+// returns its queue ID.
+func (q *Queue) Enqueue(from, rcpt string, data []byte) (string, error) {
 	_, domain, ok := storage.Split(rcpt)
 	if !ok {
-		return fmt.Errorf("queue: invalid recipient %q", rcpt)
+		return "", fmt.Errorf("queue: invalid recipient %q", rcpt)
 	}
 	now := time.Now()
 	e := &Envelope{
@@ -60,9 +63,13 @@ func (q *Queue) Enqueue(from, rcpt string, data []byte) error {
 		Domain:      domain,
 		NextAttempt: now,
 		Created:     now,
+		MessageID:   mailhdr.MessageID(data),
 		Data:        data,
 	}
-	return q.write(e)
+	if err := q.write(e); err != nil {
+		return "", err
+	}
+	return e.ID, nil
 }
 
 // Due returns the envelopes whose retry time has come, oldest first.

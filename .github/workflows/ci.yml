@@ -130,6 +130,9 @@ jobs:
           sudo test -d /etc/verta/domains
           sudo test -f /etc/verta/domains/example.com.yaml.example
           sudo test -f /etc/systemd/system/verta.service
+          # Log rotation and retention policy, and logrotate accepts it.
+          sudo test -f /etc/logrotate.d/verta
+          sudo logrotate -d /etc/logrotate.d/verta
           sudo test -d /var/lib/verta/queue
           sudo test -d /var/lib/verta/dkim
           sudo test -d /var/log/verta
@@ -189,7 +192,8 @@ jobs:
         run: |
           sudo verta --purge --yes
           for p in /etc/verta /var/lib/verta /var/log/verta \
-                   /etc/systemd/system/verta.service /usr/sbin/verta; do
+                   /etc/systemd/system/verta.service /etc/logrotate.d/verta \
+                   /usr/sbin/verta; do
             if [ -e "$p" ]; then
               echo "purge left $p behind"
               exit 1

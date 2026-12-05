@@ -39,6 +39,13 @@ var exampleDomain []byte
 //go:embed verta.service
 var Unit []byte
 
+//go:embed verta.logrotate
+var logrotateConf []byte
+
+// logrotatePath is where the log rotation (and retention) policy is
+// installed.
+const logrotatePath = "/etc/logrotate.d/verta"
+
 // unitPath is where the systemd unit is installed.
 const unitPath = "/etc/systemd/system/verta.service"
 
@@ -132,6 +139,13 @@ func Init(version string, w io.Writer) error {
 	examplePath := filepath.Join(paths.DomainsDir, "example.com.yaml.example")
 	if err := writeIfAbsent(w, examplePath, exampleDomain, 0o640); err != nil {
 		return err
+	}
+	// Log rotation and retention. Written only if absent: the retention
+	// period is the operator's decision.
+	if _, err := os.Stat(filepath.Dir(logrotatePath)); err == nil {
+		if err := writeIfAbsent(w, logrotatePath, logrotateConf, 0o644); err != nil {
+			return err
+		}
 	}
 	// The systemd unit is verta's own file, not the operator's:
 	// customization goes in a `systemctl edit` drop-in, which survives
@@ -271,6 +285,7 @@ func Purge(assumeYes bool, in io.Reader, w io.Writer) error {
 		paths.LogDir,
 		paths.StateDir, // includes queue/, dkim/, bayes, reputation
 		unitPath,
+		logrotatePath,
 	}
 	var present []string
 	for _, t := range targets {

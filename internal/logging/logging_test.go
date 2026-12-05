@@ -11,7 +11,7 @@ import (
 
 func TestOpenWritesJSON(t *testing.T) {
 	dir := t.TempDir()
-	logs, err := Open(dir)
+	logs, err := Open(dir, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +39,7 @@ func TestOpenWritesJSON(t *testing.T) {
 // Delivery events go to their own file, and nowhere else.
 func TestDeliveryStreamIsSeparate(t *testing.T) {
 	dir := t.TempDir()
-	logs, err := Open(dir)
+	logs, err := Open(dir, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestReopenAfterRotation(t *testing.T) {
 		t.Skip("logrotate-style rename of an open file is not possible on windows")
 	}
 	dir := t.TempDir()
-	logs, err := Open(dir)
+	logs, err := Open(dir, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

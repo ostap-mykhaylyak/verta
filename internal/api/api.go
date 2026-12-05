@@ -11,7 +11,9 @@
 package api
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -95,7 +97,9 @@ func (s *Server) Shutdown(timeout time.Duration) {
 	s.http.Close()
 }
 
-// auth wraps a handler with API key verification.
+// auth wraps a handler with API key verification. Every authenticated
+// call is audited (event api_call): who (the key's fingerprint, never
+// the key), from where, what, and the outcome.
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ip := clientIP(r)
@@ -105,15 +109,41 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many requests"})
 			return
 		}
-		if !s.validKey(presentedKey(r)) {
+		key, ok := s.matchKey(presentedKey(r))
+		if !ok {
 			s.log.Warn("api authentication failed",
 				"event", "api_auth_failed", "ip", ip, "path", r.URL.Path, "action", "reject")
 			w.Header().Set("WWW-Authenticate", `Bearer realm="verta"`)
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid api key"})
 			return
 		}
-		next(w, r)
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next(rec, r)
+		s.log.Info("api call",
+			"event", "api_call", "ip", ip, "key_id", KeyID(key),
+			"method", r.Method, "path", r.URL.Path, "status", rec.status,
+			"duration_ms", time.Since(start).Milliseconds())
 	}
+}
+
+// statusRecorder captures the status code a handler wrote.
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+// KeyID is the public fingerprint of an API key for the logs: the first
+// 8 hex digits of its SHA-256. It tells keys apart without revealing
+// them.
+func KeyID(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:4])
 }
 
 // presentedKey extracts the key from either accepted header.
@@ -126,19 +156,20 @@ func presentedKey(r *http.Request) string {
 	return strings.TrimSpace(r.Header.Get("X-API-Key"))
 }
 
-// validKey compares in constant time against every configured key, so
-// a timing side channel cannot reveal a prefix.
-func (s *Server) validKey(presented string) bool {
+// matchKey compares in constant time against every configured key, so
+// a timing side channel cannot reveal a prefix, and returns the key
+// that matched.
+func (s *Server) matchKey(presented string) (string, bool) {
 	if presented == "" {
-		return false
+		return "", false
 	}
-	ok := false
+	match, ok := "", false
 	for _, k := range s.keys {
 		if subtle.ConstantTimeCompare([]byte(k), []byte(presented)) == 1 {
-			ok = true
+			match, ok = k, true
 		}
 	}
-	return ok
+	return match, ok
 }
 
 func clientIP(r *http.Request) string {

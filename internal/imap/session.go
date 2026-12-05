@@ -6,10 +6,12 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"strings"
 	"time"
 
+	"github.com/ostap-mykhaylyak/verta/internal/logging"
 	"github.com/ostap-mykhaylyak/verta/internal/maildir"
 )
 
@@ -37,6 +39,7 @@ type session struct {
 	r    *bufio.Reader
 	w    *bufio.Writer
 	ip   string
+	log  *slog.Logger // the server log, tagged with this session's ID
 
 	state    state
 	tls      bool
@@ -57,6 +60,7 @@ func newSession(srv *Server, conn net.Conn) *session {
 		r:    bufio.NewReaderSize(conn, 4096),
 		w:    bufio.NewWriterSize(conn, 16*1024),
 		ip:   remoteIP(conn),
+		log:  srv.log.With("session_id", logging.NewSessionID()),
 		tls:  srv.set.Load().ImplicitTLS,
 	}
 }
@@ -296,7 +300,7 @@ func (s *session) cmdStartTLS(tag string) (quit bool) {
 	tlsConn := stdtls.Server(s.conn, set.TLS)
 	s.conn.SetReadDeadline(time.Now().Add(time.Minute))
 	if err := tlsConn.Handshake(); err != nil {
-		s.srv.log.Warn("starttls handshake failed",
+		s.log.Warn("starttls handshake failed",
 			"event", "tls_error", "protocol", "imap", "ip", s.ip, "error", err.Error())
 		return true
 	}
@@ -312,7 +316,7 @@ func (s *session) cmdStartTLS(tag string) (quit bool) {
 func (s *session) authenticate(tag, user, pass string) {
 	root, err := s.srv.backend.Authenticate(user, pass, s.ip)
 	if err != nil {
-		s.srv.log.Warn("authentication failed",
+		s.log.Warn("authentication failed",
 			"event", "auth_failed", "protocol", "imap", "ip", s.ip,
 			"user", user, "action", "reject")
 		s.out("%s NO [AUTHENTICATIONFAILED] authentication failed", tag)
@@ -324,10 +328,10 @@ func (s *session) authenticate(tag, user, pass string) {
 	// stalls. Non-fatal — a read-only or missing home should not block
 	// login, the folders just will not be there.
 	if err := maildir.EnsureStandardFolders(s.root); err != nil {
-		s.srv.log.Warn("could not create standard folders",
+		s.log.Warn("could not create standard folders",
 			"protocol", "imap", "user", s.user, "error", err.Error())
 	}
-	s.srv.log.Info("authentication succeeded",
+	s.log.Info("authentication succeeded",
 		"event", "auth_ok", "protocol", "imap", "ip", s.ip, "user", s.user)
 	s.out("%s OK [CAPABILITY %s] LOGIN completed", tag, s.capabilities())
 }
@@ -642,7 +646,7 @@ func (s *session) cmdClose(tag string) {
 		if !s.readOnly {
 			// CLOSE expunges silently, without EXPUNGE responses.
 			if _, err := s.mbox.Expunge(); err != nil {
-				s.srv.log.Error("expunge failed", "protocol", "imap",
+				s.log.Error("expunge failed", "protocol", "imap",
 					"user", s.user, "error", err.Error())
 			}
 		}
@@ -716,7 +720,7 @@ func (s *session) cmdAppend(tag string, p *parser) {
 		}
 		m, err := mb.Append([]byte(data), flags, internal)
 		if err != nil {
-			s.srv.log.Error("append failed", "protocol", "imap",
+			s.log.Error("append failed", "protocol", "imap",
 				"user", s.user, "error", err.Error())
 			s.out("%s NO append failed", tag)
 			return

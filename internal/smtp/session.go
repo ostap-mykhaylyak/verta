@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/textproto"
 	"strings"
@@ -15,6 +16,8 @@ import (
 
 	"github.com/ostap-mykhaylyak/verta/internal/auth"
 	"github.com/ostap-mykhaylyak/verta/internal/filter"
+	"github.com/ostap-mykhaylyak/verta/internal/logging"
+	"github.com/ostap-mykhaylyak/verta/internal/mailhdr"
 	"github.com/ostap-mykhaylyak/verta/internal/ratelimit"
 	"github.com/ostap-mykhaylyak/verta/internal/routing"
 )
@@ -35,6 +38,7 @@ type session struct {
 	r    *bufio.Reader
 	w    *bufio.Writer
 	ip   string
+	log  *slog.Logger // the server log, tagged with this session's ID
 
 	helo    string
 	tls     bool
@@ -42,6 +46,7 @@ type session struct {
 	from    string
 	fromSet bool
 	rcpts   []rcpt
+	queued  []string // queue IDs created by the current DATA
 }
 
 type rcpt struct {
@@ -58,6 +63,7 @@ func newSession(srv *Server, conn net.Conn, ip string) *session {
 		r:    bufio.NewReaderSize(conn, 4096),
 		w:    bufio.NewWriterSize(conn, 4096),
 		ip:   ip,
+		log:  srv.log.With("session_id", logging.NewSessionID()),
 		tls:  srv.set.Load().ImplicitTLS,
 	}
 }
@@ -200,7 +206,7 @@ func (s *session) cmdStartTLS() (quit bool) {
 	tlsConn := stdtls.Server(s.conn, set.TLS)
 	s.conn.SetReadDeadline(time.Now().Add(cmdTimeout))
 	if err := tlsConn.Handshake(); err != nil {
-		s.srv.log.Warn("starttls handshake failed",
+		s.log.Warn("starttls handshake failed",
 			"event", "tls_error", "protocol", "smtp", "ip", s.ip, "error", err.Error())
 		return true
 	}
@@ -251,16 +257,16 @@ func (s *session) cmdAuth(arg string) {
 	case err == nil:
 		s.authed = strings.ToLower(user)
 		set.Stats.IncAuthOK()
-		s.srv.log.Info("authentication succeeded",
+		s.log.Info("authentication succeeded",
 			"event", "auth_ok", "protocol", "smtp", "ip", s.ip, "user", s.authed)
 		s.reply("235 2.7.0 authentication successful")
 	case errors.Is(err, auth.ErrLocked):
-		s.srv.log.Warn("authentication locked out",
+		s.log.Warn("authentication locked out",
 			"event", "auth_locked", "protocol", "smtp", "ip", s.ip, "user", user, "action", "reject")
 		s.reply("454 4.7.0 too many failed attempts, try again later")
 	default:
 		set.Stats.IncAuthFail()
-		s.srv.log.Warn("authentication failed",
+		s.log.Warn("authentication failed",
 			"event", "auth_failed", "protocol", "smtp", "ip", s.ip, "user", user, "action", "reject")
 		s.reply("535 5.7.8 authentication credentials invalid")
 	}
@@ -352,7 +358,7 @@ func (s *session) cmdMail(arg string) {
 	// whatever the client claims. Spoofed From at the envelope level
 	// is refused and logged.
 	if set.Mode == ModeSubmission && addr != s.authed {
-		s.srv.log.Warn("sender spoof rejected",
+		s.log.Warn("sender spoof rejected",
 			"event", "sender_mismatch", "protocol", "smtp", "ip", s.ip,
 			"user", s.authed, "claimed", addr, "action", "reject")
 		s.reply("553 5.7.1 sender address must be the authenticated user")
@@ -399,14 +405,14 @@ func (s *session) cmdRcpt(arg string) {
 		// unconditionally.
 		if !local {
 			set.Stats.IncRelayDeny()
-			s.srv.log.Warn("relay denied",
+			s.log.Warn("relay denied",
 				"event", "relay_denied", "protocol", "smtp", "ip", s.ip,
 				"from", s.from, "rcpt", addr, "action", "reject")
 			s.reply("554 5.7.1 relay access denied")
 			return
 		}
 		if !set.Limits.RcptAllowed(s.ip) {
-			s.srv.log.Warn("recipient rate limited",
+			s.log.Warn("recipient rate limited",
 				"event", "ratelimit", "protocol", "smtp", "ip", s.ip, "action", "reject_rcpt")
 			s.reply("452 4.4.5 too many recipients, slow down")
 			return
@@ -415,7 +421,7 @@ func (s *session) cmdRcpt(arg string) {
 		// Submission: per-user outbound protection (compromised
 		// account containment).
 		if !set.OutLimits.RcptAllowed(s.authed) {
-			s.srv.log.Warn("outbound recipient limit exceeded",
+			s.log.Warn("outbound recipient limit exceeded",
 				"event", "ratelimit_out", "protocol", "smtp", "ip", s.ip,
 				"user", s.authed, "action", "reject_rcpt")
 			s.reply("452 4.4.5 recipient quota exceeded, try again later")
@@ -427,7 +433,7 @@ func (s *session) cmdRcpt(arg string) {
 	// sender, sender domain, IP). Checked for every recipient, local or
 	// relayed, before the recipient is accepted.
 	if ok, dim := set.Governor.RcptAllowed(s.direction(), s.limitValues(addr, domain)); !ok {
-		s.srv.log.Warn("recipient rate limited by rule",
+		s.log.Warn("recipient rate limited by rule",
 			"event", "ratelimit_rule", "protocol", "smtp", "ip", s.ip,
 			"dimension", dim, "rcpt", addr, "action", "reject_rcpt")
 		s.reply("452 4.4.5 recipient rate limit exceeded, try again later")
@@ -457,13 +463,13 @@ func (s *session) cmdData() (quit bool) {
 	set := s.set()
 	if set.Mode == ModeInbound {
 		if !set.Limits.MsgAllowed(s.ip) {
-			s.srv.log.Warn("message rate limited",
+			s.log.Warn("message rate limited",
 				"event", "ratelimit", "protocol", "smtp", "ip", s.ip, "action", "reject_message")
 			s.reply("421 4.7.0 too many messages, closing connection")
 			return true
 		}
 	} else if !set.OutLimits.MsgAllowed(s.authed) {
-		s.srv.log.Warn("outbound message limit exceeded",
+		s.log.Warn("outbound message limit exceeded",
 			"event", "ratelimit_out", "protocol", "smtp", "ip", s.ip,
 			"user", s.authed, "action", "suspend_sending")
 		s.reply("452 4.2.1 sending quota exceeded, try again later")
@@ -473,7 +479,7 @@ func (s *session) cmdData() (quit bool) {
 		// domain over its daily ramp is held back here.
 		_, domain, _ := splitAddr(s.authed)
 		if ok, reason := s.srv.backend.MaySend(s.authed, domain); !ok {
-			s.srv.log.Warn("sending refused by reputation",
+			s.log.Warn("sending refused by reputation",
 				"event", "reputation_block", "protocol", "smtp", "ip", s.ip,
 				"user", s.authed, "reason", reason, "action", "reject")
 			s.reply("450 4.7.1 " + reason)
@@ -484,7 +490,7 @@ func (s *session) cmdData() (quit bool) {
 	// domain: one message token per distinct destination; per
 	// sender/IP: one per message).
 	if ok, dim := set.Governor.MsgAllowed(s.direction(), s.limitValues("", ""), s.rcptAddrs(), splitRcptAddr); !ok {
-		s.srv.log.Warn("message rate limited by rule",
+		s.log.Warn("message rate limited by rule",
 			"event", "ratelimit_rule", "protocol", "smtp", "ip", s.ip,
 			"dimension", dim, "action", "reject_message")
 		s.reply("452 4.4.5 message rate limit exceeded, try again later")
@@ -530,7 +536,7 @@ func (s *session) cmdData() (quit bool) {
 		switch sr.Action {
 		case ScreenReject:
 			set.Stats.IncRejected()
-			s.srv.log.Warn("message rejected by policy",
+			s.log.Warn("message rejected by policy",
 				"event", "policy_reject", "protocol", "smtp", "ip", s.ip,
 				"from", s.from, "reason", sr.Reason, "action", "reject")
 			s.resetTransaction()
@@ -538,7 +544,7 @@ func (s *session) cmdData() (quit bool) {
 			return false
 		case ScreenQuarantine:
 			set.Stats.IncSpam()
-			s.srv.log.Warn("message quarantined by policy",
+			s.log.Warn("message quarantined by policy",
 				"event", "policy_quarantine", "protocol", "smtp", "ip", s.ip,
 				"from", s.from, "reason", sr.Reason, "action", "quarantine")
 			spam = true
@@ -555,7 +561,7 @@ func (s *session) cmdData() (quit bool) {
 			if signed, err := s.srv.backend.Sign(domain, msg); err == nil {
 				msg = signed
 			} else {
-				s.srv.log.Error("dkim signing failed",
+				s.log.Error("dkim signing failed",
 					"event", "dkim_error", "protocol", "smtp",
 					"user", s.authed, "domain", domain, "error", err.Error())
 			}
@@ -564,10 +570,14 @@ func (s *session) cmdData() (quit bool) {
 
 	accepted := 0
 	overQuota := false
+	s.queued = nil
 	for _, r := range s.rcpts {
 		var err error
 		if r.remote {
-			err = s.srv.backend.Enqueue(s.from, r.addr, msg)
+			var id string
+			if id, err = s.srv.backend.Enqueue(s.from, r.addr, msg); err == nil {
+				s.queued = append(s.queued, id)
+			}
 		} else {
 			err = s.deliverPlan(r, spam, msg)
 		}
@@ -575,7 +585,7 @@ func (s *session) cmdData() (quit bool) {
 			if errors.Is(err, errOverQuota) {
 				overQuota = true // already logged in deliverPlan
 			} else {
-				s.srv.log.Error("delivery failed",
+				s.log.Error("delivery failed",
 					"event", "delivery_error", "protocol", "smtp", "ip", s.ip,
 					"rcpt", r.addr, "error", err.Error())
 			}
@@ -601,12 +611,20 @@ func (s *session) cmdData() (quit bool) {
 		set.Stats.IncSubmitted()
 		if s.srv.backend.Sent != nil {
 			_, domain, _ := splitAddr(s.authed)
-			s.srv.backend.Sent(s.authed, domain)
+			s.srv.backend.Sent(s.authed, domain, len(s.queued))
 		}
 	}
-	s.srv.log.Info("message accepted",
-		"event", event, "protocol", "smtp", "ip", s.ip, "user", s.authed,
-		"from", s.from, "rcpts", len(s.rcpts), "size", n, "tls", s.tls)
+	// message_id and queue_ids tie this line to the delivery.log
+	// lines of the same message.
+	attrs := []any{"event", event, "protocol", "smtp", "ip", s.ip, "user", s.authed,
+		"from", s.from, "rcpts", len(s.rcpts), "size", n, "tls", s.tls}
+	if id := mailhdr.MessageID(msg); id != "" {
+		attrs = append(attrs, "message_id", id)
+	}
+	if len(s.queued) > 0 {
+		attrs = append(attrs, "queue_ids", s.queued)
+	}
+	s.log.Info("message accepted", attrs...)
 	s.resetTransaction()
 	s.reply("250 2.0.0 OK message accepted for delivery")
 	return false
@@ -633,7 +651,7 @@ func (s *session) deliverPlan(r rcpt, spam bool, msg []byte) error {
 		if s.srv.backend.Quota != nil {
 			if ok, reason := s.srv.backend.Quota(l.Mailbox, int64(len(msg))); !ok {
 				overQuota = true
-				s.srv.log.Warn("delivery over quota",
+				s.log.Warn("delivery over quota",
 					"event", "over_quota", "protocol", "smtp", "ip", s.ip,
 					"rcpt", l.Mailbox.Email, "reason", reason, "action", "defer")
 				continue
@@ -686,7 +704,11 @@ func (s *session) forward(forwardDomain, rcpt string, msg []byte) error {
 	if s.srv.backend.Forward == nil {
 		return nil
 	}
-	return s.srv.backend.Forward(s.from, forwardDomain, rcpt, msg)
+	id, err := s.srv.backend.Forward(s.from, forwardDomain, rcpt, msg)
+	if err == nil {
+		s.queued = append(s.queued, id)
+	}
+	return err
 }
 
 // assemble prepends the trace headers to the received body. Only the

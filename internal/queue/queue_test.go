@@ -19,7 +19,7 @@ func TestEnqueuePersistsAcrossReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := q.Enqueue("a@here.it", "b@there.org", []byte("Subject: x\r\n\r\nbody")); err != nil {
+	if _, err := q.Enqueue("a@here.it", "b@there.org", []byte("Subject: x\r\n\r\nbody")); err != nil {
 		t.Fatal(err)
 	}
 

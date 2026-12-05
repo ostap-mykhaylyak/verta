@@ -2,8 +2,11 @@ package smtp
 
 import (
 	"bufio"
+	"bytes"
 	stdtls "crypto/tls"
 	"encoding/base64"
+	"encoding/json"
+	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -41,6 +44,13 @@ func (e *enqueueLog) list() []string {
 // listener (the 465 personality: simplest to test AUTH against).
 func submissionServer(t *testing.T, mailRoot string, mutate func(*Settings)) (addr string, enq *enqueueLog) {
 	t.Helper()
+	return submissionServerLog(t, mailRoot, mutate, nil)
+}
+
+// submissionServerLog is submissionServer with the server log written
+// to w (nil: errors only, to stderr).
+func submissionServerLog(t *testing.T, mailRoot string, mutate func(*Settings), w io.Writer) (addr string, enq *enqueueLog) {
+	t.Helper()
 	hash, err := auth.HashArgon2id("pw")
 	if err != nil {
 		t.Fatal(err)
@@ -69,12 +79,16 @@ func submissionServer(t *testing.T, mailRoot string, mutate func(*Settings)) (ad
 		Store:         storeToMaildir,
 		Postmaster:    func() string { return "admin@example.com" },
 		Authenticate:  authr.Verify,
-		Enqueue: func(from, rcpt string, data []byte) error {
+		Enqueue: func(from, rcpt string, data []byte) (string, error) {
 			enq.add(rcpt)
-			return nil
+			return "q-" + rcpt, nil
 		},
 	}
-	srv := New(set, backend, 8, slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})))
+	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+	if w != nil {
+		log = slog.New(slog.NewJSONHandler(w, nil))
+	}
+	srv := New(set, backend, 8, log)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -244,7 +258,7 @@ func TestAuthRefusedWithoutTLS(t *testing.T) {
 		Store:         func(storage.Mailbox, string, string, bool, bool, []byte) error { return nil },
 		Postmaster:    func() string { return "" },
 		Authenticate:  authr.Verify,
-		Enqueue:       func(string, string, []byte) error { return nil },
+		Enqueue:       func(string, string, []byte) (string, error) { return "q1", nil },
 	}
 	srv := New(set, backend, 4, slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})))
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -267,4 +281,78 @@ func TestAuthRefusedWithoutTLS(t *testing.T) {
 	}
 	c.send("AUTH PLAIN " + authPlainArg("a@b.c", "pw"))
 	c.expect("530") // must STARTTLS first
+}
+
+// syncBuffer is a bytes.Buffer safe for the server goroutine to write
+// while the test reads.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) records(t *testing.T) []map[string]any {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(s.b.String()), "\n") {
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("log line is not JSON: %v\n%s", err, line)
+		}
+		out = append(out, rec)
+	}
+	return out
+}
+
+// The accept line ties the message to its deliveries: it carries the
+// Message-ID and the queue IDs, and every line of the session shares
+// one session_id.
+func TestSubmissionLogTracesMessage(t *testing.T) {
+	var buf syncBuffer
+	addr, _ := submissionServerLog(t, t.TempDir(), nil, &buf)
+	c := dialTLS(t, addr)
+	c.expect("220")
+	c.send("EHLO client.test")
+	c.expect("250")
+	c.send("AUTH PLAIN " + authPlainArg("admin@example.com", "pw"))
+	c.expect("235")
+	c.send("MAIL FROM:<admin@example.com>")
+	c.expect("250")
+	c.send("RCPT TO:<friend@remote.org>")
+	c.expect("250")
+	c.send("DATA")
+	c.expect("354")
+	c.send("Message-ID: <trace-1@example.com>\r\nSubject: out\r\n\r\nciao\r\n.")
+	c.expect("250")
+	c.send("QUIT")
+	c.expect("221")
+
+	var accepted map[string]any
+	sids := map[any]bool{}
+	for _, rec := range buf.records(t) {
+		sids[rec["session_id"]] = true
+		if rec["event"] == "message_submitted" {
+			accepted = rec
+		}
+	}
+	if accepted == nil {
+		t.Fatal("no message_submitted line")
+	}
+	if accepted["message_id"] != "trace-1@example.com" {
+		t.Errorf("message_id = %v", accepted["message_id"])
+	}
+	ids, _ := accepted["queue_ids"].([]any)
+	if len(ids) != 1 || ids[0] != "q-friend@remote.org" {
+		t.Errorf("queue_ids = %v", accepted["queue_ids"])
+	}
+	if len(sids) != 1 || sids[nil] || sids[""] {
+		t.Errorf("every line should carry the same session_id: %v", sids)
+	}
 }

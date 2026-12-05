@@ -40,10 +40,10 @@ func TestRoutedDeliveryFiltersAndForwards(t *testing.T) {
 			}, true
 		},
 		Store: storeToMaildir,
-		Forward: func(from, dom, rcpt string, msg []byte) error {
+		Forward: func(from, dom, rcpt string, msg []byte) (string, error) {
 			forwardDomain = dom
 			forwards = append(forwards, rcpt)
-			return nil
+			return "q-fwd", nil
 		},
 		Postmaster: func() string { return "" },
 	}

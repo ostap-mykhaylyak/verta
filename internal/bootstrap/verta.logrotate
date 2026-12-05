@@ -1,0 +1,19 @@
+# verta logs: rotated daily, kept 90 days, then deleted.
+#
+# The logs carry mail addresses and client IPs, which are personal data:
+# keep them only as long as you need them, and state the period in your
+# privacy notice. Change "rotate" to change the retention (in days).
+# This file is yours: `verta --init` never overwrites it.
+/var/log/verta/*.log {
+    daily
+    rotate 90
+    missingok
+    notifempty
+    compress
+    delaycompress
+    create 0640 root root
+    sharedscripts
+    postrotate
+        systemctl kill -s HUP verta.service >/dev/null 2>&1 || true
+    endscript
+}

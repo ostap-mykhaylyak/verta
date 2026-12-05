@@ -76,10 +76,13 @@ func (s *Scheduler) deliveryLog() *slog.Logger {
 	return s.log
 }
 
-// replyAttrs renders a Reply as log attributes, omitting what the
-// attempt never reached.
-func replyAttrs(bind string, r Reply) []any {
+// replyAttrs renders the message ID and a Reply as log attributes,
+// omitting what the attempt never reached.
+func replyAttrs(e *Envelope, bind string, r Reply) []any {
 	var a []any
+	if e.MessageID != "" {
+		a = append(a, "message_id", e.MessageID)
+	}
 	if bind != "" {
 		a = append(a, "source_ip", bind)
 	}
@@ -206,7 +209,7 @@ func (s *Scheduler) attempt(e *Envelope, now time.Time) {
 	}
 
 	reply, err := s.t.Deliver(e, bind, helo)
-	ra := replyAttrs(bind, reply)
+	ra := replyAttrs(e, bind, reply)
 	dl := s.deliveryLog()
 	if err == nil {
 		s.countDelivered()

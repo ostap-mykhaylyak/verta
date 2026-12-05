@@ -17,6 +17,7 @@ import (
 
 	"github.com/ostap-mykhaylyak/verta/internal/blacklist"
 	"github.com/ostap-mykhaylyak/verta/internal/filter"
+	"github.com/ostap-mykhaylyak/verta/internal/logging"
 	"github.com/ostap-mykhaylyak/verta/internal/pace"
 	"github.com/ostap-mykhaylyak/verta/internal/paths"
 	"github.com/ostap-mykhaylyak/verta/internal/quota"
@@ -64,6 +65,7 @@ type Config struct {
 	Users   []User   `yaml:"users"`
 	API     API      `yaml:"api"`
 	Log     Log      `yaml:"log"`
+	Alerts  Alerts   `yaml:"alerts"`
 
 	// Warnings collects non-fatal findings from validation.
 	Warnings []string `yaml:"-"`
@@ -73,6 +75,8 @@ type Config struct {
 	govRules []ratelimit.GovRule
 	// throttleConfig is the scoped pacing configuration compiled at load.
 	throttleConfig pace.Config
+	// sources fingerprints the files this configuration was read from.
+	sources map[string]string
 }
 
 // Server holds global daemon settings.
@@ -264,6 +268,29 @@ type Reputation struct {
 
 // IsEnabled reports whether reputation tracking runs.
 func (r Reputation) IsEnabled() bool { return r.Enabled == nil || *r.Enabled }
+
+// Alerts configures the anomaly events written to the service log
+// (outbound_anomaly, auth_new_network). They only report; nothing is
+// blocked.
+type Alerts struct {
+	Enabled *bool `yaml:"enabled"`
+	// File persists the hourly baselines and the known login networks.
+	File string `yaml:"file"`
+	// MinPerHour is the outbound volume below which nothing alerts.
+	MinPerHour int `yaml:"min_per_hour"`
+	// Factor: alert when a mailbox or domain sends this many times its
+	// usual hourly rate in the last hour.
+	Factor float64 `yaml:"factor"`
+	// NewNetwork alerts on a login from a network (/24, /48) the
+	// account has never used.
+	NewNetwork *bool `yaml:"new_network"`
+}
+
+// IsEnabled reports whether anomaly alerts run.
+func (a Alerts) IsEnabled() bool { return a.Enabled == nil || *a.Enabled }
+
+// NewNetworkEnabled reports whether the new-network login event runs.
+func (a Alerts) NewNetworkEnabled() bool { return a.NewNetwork == nil || *a.NewNetwork }
 
 // WarmUp is the sending ramp for new domains.
 type WarmUp struct {
@@ -500,6 +527,10 @@ type API struct {
 // Log configures the JSON log output.
 type Log struct {
 	Dir string `yaml:"dir"`
+	// Forward copies every line to a remote syslog collector
+	// (udp://, tcp:// or tls://host:port). Empty: local files only.
+	// Read at start: changing it needs a restart.
+	Forward string `yaml:"forward"`
 }
 
 // defaults returns a Config pre-filled with the standard layout.
@@ -611,6 +642,7 @@ func Load(path string) (*Config, error) {
 	}
 	cfg.compileRateLimitRules()
 	cfg.compileThrottle()
+	cfg.sources = hashSources(path, cfg.DomainsDir)
 	return cfg, nil
 }
 
@@ -771,6 +803,22 @@ func (c *Config) validate() error {
 		}
 	}
 
+	// --- alerts ---
+	if c.Alerts.IsEnabled() {
+		if c.Alerts.File == "" {
+			c.Alerts.File = paths.StateDir + "/alerts.json"
+		}
+		if c.Alerts.MinPerHour == 0 {
+			c.Alerts.MinPerHour = 50
+		}
+		if c.Alerts.Factor == 0 {
+			c.Alerts.Factor = 5
+		}
+		if c.Alerts.MinPerHour < 0 || c.Alerts.Factor < 1 {
+			return fmt.Errorf("alerts: min_per_hour must be positive and factor at least 1")
+		}
+	}
+
 	// --- reputation ---
 	if c.Reputation.IsEnabled() {
 		if c.Reputation.File == "" {
@@ -909,6 +957,15 @@ func (c *Config) validate() error {
 	}
 
 	// --- log ---
+	if c.Log.Forward != "" {
+		scheme, _, err := logging.ParseForward(c.Log.Forward)
+		if err != nil {
+			return err
+		}
+		if scheme != "tls" {
+			c.warnf("log.forward uses %s: log lines carry mail addresses and client IPs in clear; use tls:// outside a private network", scheme)
+		}
+	}
 	if c.Log.Dir == "" {
 		c.Log.Dir = paths.LogDir
 	}

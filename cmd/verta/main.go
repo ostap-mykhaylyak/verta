@@ -36,6 +36,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ostap-mykhaylyak/verta/internal/anomaly"
 	"github.com/ostap-mykhaylyak/verta/internal/antispam"
 	"github.com/ostap-mykhaylyak/verta/internal/antivirus"
 	"github.com/ostap-mykhaylyak/verta/internal/api"
@@ -58,6 +59,7 @@ import (
 	"github.com/ostap-mykhaylyak/verta/internal/queue"
 	"github.com/ostap-mykhaylyak/verta/internal/quota"
 	"github.com/ostap-mykhaylyak/verta/internal/ratelimit"
+	"github.com/ostap-mykhaylyak/verta/internal/report"
 	"github.com/ostap-mykhaylyak/verta/internal/reputation"
 	"github.com/ostap-mykhaylyak/verta/internal/routing"
 	"github.com/ostap-mykhaylyak/verta/internal/smtp"
@@ -225,6 +227,38 @@ func main() {
 		fmt.Printf("DKIM key generated for %s (selector %s).\n\nPublish this DNS record:\n\n%s. IN TXT %q\n",
 			domain, *selector, name, value)
 
+	case "report":
+		fs := flag.NewFlagSet("report", flag.ExitOnError)
+		cfgPath := fs.String("config", paths.ConfigFile, "config file (for log.dir and the hostname)")
+		logDir := fs.String("log-dir", "", "read the logs from this directory instead of log.dir")
+		since := fs.Duration("since", 24*time.Hour, "window to summarize, back from now")
+		asJSON := fs.Bool("json", false, "machine-readable output")
+		quiet := fs.Bool("quiet", false, "print nothing when nothing needs attention (for cron)")
+		fs.Parse(args)
+
+		dir, host := *logDir, ""
+		if cfg, err := config.Load(*cfgPath); err == nil {
+			host = cfg.Server.Hostname
+			if dir == "" {
+				dir = cfg.Log.Dir
+			}
+		} else if dir == "" {
+			fatalIf(fmt.Errorf("config: %w (or pass --log-dir)", err))
+		}
+		now := time.Now()
+		r, err := report.Build(dir, now.Add(-*since), now)
+		fatalIf(err)
+		if *quiet && !r.Attention() {
+			return
+		}
+		if *asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			fatalIf(enc.Encode(r))
+			return
+		}
+		r.Print(os.Stdout, host)
+
 	case "security-check", "audit", "container-check":
 		fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 		cfgPath := fs.String("config", paths.ConfigFile, "config file")
@@ -270,6 +304,7 @@ var flagCommands = map[string]bool{
 	"init": true, "purge": true, "status": true, "check-config": true,
 	"version": true, "hash-password": true, "generate-dkim": true,
 	"audit": true, "security-check": true, "container-check": true,
+	"report": true,
 }
 
 // normalizeCommand maps the word the user typed to its internal name,
@@ -315,6 +350,8 @@ Everything else (--flags):
   --hash-password  read a password from stdin, print its argon2id hash
   --generate-dkim  create a domain's DKIM key, print the DNS record
   --version        print version and exit
+  --report         summarize the logs: outbound, inbound, logins, alerts
+                   (--since 24h, --quiet for cron, --json)
 
 Diagnostics (--flags, exit 1 when a check fails):
   --audit           inspect the local configuration and filesystem, no network
@@ -348,7 +385,7 @@ func runDaemon(cfgPath, pidfile, sockPath string) (err error) {
 	}
 	cfg := mgr.Get()
 
-	logs, err := logging.Open(cfg.Log.Dir)
+	logs, err := logging.Open(cfg.Log.Dir, logging.Options{Forward: cfg.Log.Forward, Hostname: cfg.Server.Hostname})
 	if err != nil {
 		return err
 	}
@@ -363,6 +400,8 @@ func runDaemon(cfgPath, pidfile, sockPath string) (err error) {
 	}()
 
 	logs.Service.Info("starting", "version", version, "config", cfgPath, "pid", os.Getpid())
+	logs.Service.Info("configuration loaded",
+		"event", "config_loaded", "fingerprint", cfg.Fingerprint(), "files", len(cfg.Sources()))
 	for _, w := range cfg.Warnings {
 		logs.Service.Warn("config warning", "warning", w)
 	}
@@ -470,6 +509,39 @@ func runDaemon(cfgPath, pidfile, sockPath string) (err error) {
 		logs.Service.Info("reputation enabled",
 			"file", cfg.Reputation.File, "warmup", cfg.Reputation.WarmUp.Enabled)
 	}
+	// --- anomaly alerts: outbound volume against each sender's own
+	// habits, and logins from networks an account has never used ---
+	alertCfg := func(cfg *config.Config) anomaly.Config {
+		return anomaly.Config{
+			MinPerHour: cfg.Alerts.MinPerHour,
+			Factor:     cfg.Alerts.Factor,
+			NewNetwork: cfg.Alerts.NewNetworkEnabled(),
+		}
+	}
+	var alerts *anomaly.Detector
+	if cfg.Alerts.IsEnabled() {
+		var err error
+		alerts, err = anomaly.Open(cfg.Alerts.File, alertCfg(cfg), logs.Service)
+		if err != nil {
+			logs.Service.Warn("alert state not loaded, starting empty",
+				"file", cfg.Alerts.File, "error", err.Error())
+			alerts, _ = anomaly.Open("", alertCfg(cfg), logs.Service)
+		}
+		logs.Service.Info("anomaly alerts enabled",
+			"min_per_hour", cfg.Alerts.MinPerHour, "factor", cfg.Alerts.Factor,
+			"new_network", cfg.Alerts.NewNetworkEnabled())
+	}
+	// authWatched wraps a credential check so every successful login is
+	// also seen by the new-network detector.
+	authWatched := func(protocol string, verify func(email, password, ip string) error) func(email, password, ip string) error {
+		return func(email, password, ip string) error {
+			err := verify(email, password, ip)
+			if err == nil && alerts != nil {
+				alerts.Login(strings.ToLower(email), ip, protocol)
+			}
+			return err
+		}
+	}
 	warmUp := func(cfg *config.Config) reputation.WarmUp {
 		w := cfg.Reputation.WarmUp
 		return reputation.WarmUp{Enabled: w.Enabled, Day1: w.Day1, Day7: w.Day7, Full: w.FullPerDay}
@@ -537,6 +609,11 @@ func runDaemon(cfgPath, pidfile, sockPath string) (err error) {
 		if rep != nil {
 			if err := rep.Save(); err != nil {
 				logs.Service.Error("reputation save failed", "error", err.Error())
+			}
+		}
+		if alerts != nil {
+			if err := alerts.Save(); err != nil {
+				logs.Service.Error("alert state save failed", "error", err.Error())
 			}
 		}
 	}
@@ -618,7 +695,7 @@ func runDaemon(cfgPath, pidfile, sockPath string) (err error) {
 			}
 			return true, ""
 		},
-		Forward: func(from, forwardDomain, rcpt string, msg []byte) error {
+		Forward: func(from, forwardDomain, rcpt string, msg []byte) (string, error) {
 			sender := from
 			if secret := mgr.Get().Forwarding.SRSSecret; secret != "" && from != "" {
 				sender = srs.Forward(secret, forwardDomain, from)
@@ -631,7 +708,7 @@ func runDaemon(cfgPath, pidfile, sockPath string) (err error) {
 			}
 			return ""
 		},
-		Authenticate: authr.Verify,
+		Authenticate: authWatched("smtp", authr.Verify),
 		Enqueue:      q.Enqueue,
 		Screen: func(ip, helo, from string, data []byte) smtp.ScreenResult {
 			cfg := mgr.Get()
@@ -719,7 +796,10 @@ func runDaemon(cfgPath, pidfile, sockPath string) (err error) {
 			}
 			return true, ""
 		},
-		Sent: func(user, domain string) {
+		Sent: func(user, domain string, outbound int) {
+			if alerts != nil {
+				alerts.Sent(user, domain, outbound)
+			}
 			if rep == nil {
 				return
 			}
@@ -786,15 +866,31 @@ func runDaemon(cfgPath, pidfile, sockPath string) (err error) {
 
 	// Mail access (IMAP and POP3) authenticates the same accounts as
 	// submission and resolves the mailbox through the same storage rules.
-	accessAuth := func(email, password, ip string) (string, error) {
-		if err := authr.Verify(email, password, ip); err != nil {
-			return "", err
+	accessAuthFor := func(protocol string) func(email, password, ip string) (string, error) {
+		verify := authWatched(protocol, authr.Verify)
+		return func(email, password, ip string) (string, error) {
+			if err := verify(email, password, ip); err != nil {
+				return "", err
+			}
+			mb, ok := storage.Resolve(mgr.Get(), strings.ToLower(email))
+			if !ok {
+				return "", fmt.Errorf("no mailbox for %s", email)
+			}
+			return mb.Dir, nil
 		}
-		mb, ok := storage.Resolve(mgr.Get(), strings.ToLower(email))
-		if !ok {
-			return "", fmt.Errorf("no mailbox for %s", email)
+	}
+
+	// apiReload hands an admin-API reload to the main loop, which runs it
+	// exactly like SIGHUP and answers on the given channel.
+	apiReload := make(chan chan error)
+	apiReloadFn := func() error {
+		done := make(chan error, 1)
+		select {
+		case apiReload <- done:
+			return <-done
+		case <-time.After(30 * time.Second):
+			return fmt.Errorf("reload timed out")
 		}
-		return mb.Dir, nil
 	}
 
 	// ensureListeners binds every configured listener that should be up
@@ -866,7 +962,7 @@ func runDaemon(cfgPath, pidfile, sockPath string) (err error) {
 				ln = stdtls.NewListener(ln, store.Config())
 			}
 			srv := imap.New(imapSettings(cfg, store, sp.implicit),
-				imap.Backend{Authenticate: accessAuth, Quota: imapQuota}, cfg.Server.Workers, logs.Service)
+				imap.Backend{Authenticate: accessAuthFor("imap"), Quota: imapQuota}, cfg.Server.Workers, logs.Service)
 			go func(name string, srv *imap.Server, ln net.Listener) {
 				if err := srv.Serve(ln); err != nil {
 					logs.Service.Error("imap server failed", "protocol", name, "error", err.Error())
@@ -902,7 +998,7 @@ func runDaemon(cfgPath, pidfile, sockPath string) (err error) {
 				ln = stdtls.NewListener(ln, store.Config())
 			}
 			srv := pop3.New(pop3Settings(cfg, store, sp.implicit),
-				pop3.Backend{Authenticate: accessAuth}, cfg.Server.Workers, logs.Service)
+				pop3.Backend{Authenticate: accessAuthFor("pop3")}, cfg.Server.Workers, logs.Service)
 			go func(name string, srv *pop3.Server, ln net.Listener) {
 				if err := srv.Serve(ln); err != nil {
 					logs.Service.Error("pop3 server failed", "protocol", name, "error", err.Error())
@@ -920,7 +1016,7 @@ func runDaemon(cfgPath, pidfile, sockPath string) (err error) {
 			} else {
 				srv := api.New(cfg.API.Address, cfg.API.Keys, api.Deps{
 					Config:     mgr.Get,
-					Reload:     mgr.Reload,
+					Reload:     apiReloadFn,
 					QueueSize:  q.Size,
 					Reputation: rep,
 					Version:    version,
@@ -963,6 +1059,9 @@ func runDaemon(cfgPath, pidfile, sockPath string) (err error) {
 		}
 		for _, r := range pop3Servers {
 			r.srv.Update(pop3Settings(cfg, store, r.implicit))
+		}
+		if alerts != nil {
+			alerts.SetConfig(alertCfg(cfg))
 		}
 	}
 
@@ -1011,6 +1110,44 @@ func runDaemon(cfgPath, pidfile, sockPath string) (err error) {
 	refresh := time.NewTicker(certRefreshInterval)
 	defer refresh.Stop()
 
+	// reload re-reads the configuration and applies it to everything
+	// running. SIGHUP and the admin API both come through here, on this
+	// goroutine, so listeners and limiters are never touched from two
+	// places at once. The audit line names the files that changed.
+	reload := func(source string) error {
+		old := mgr.Get()
+		if err := mgr.Reload(); err != nil {
+			logs.Service.Error("config reload failed, keeping previous config",
+				"event", "config_reload_failed", "source", source, "error", err.Error())
+			return err
+		}
+		cfg := mgr.Get()
+		added, removed, changed := config.SourceChanges(old, cfg)
+		logs.Service.Info("configuration reloaded",
+			"event", "config_reload", "source", source,
+			"fingerprint", cfg.Fingerprint(), "previous", old.Fingerprint(),
+			"added", added, "removed", removed, "changed", changed)
+		for _, w := range cfg.Warnings {
+			logs.Service.Warn("config warning", "warning", w)
+		}
+		for _, w := range store.Reload(tlsParams(cfg)) {
+			logs.Service.Warn("tls warning", "warning", w)
+		}
+		limits = newLimits(cfg)
+		updateAll(cfg, limits)
+		// Bring up listeners that became possible now that the
+		// certificate is loaded, so `verta reload` after installing a
+		// certificate needs no `verta restart` to open the mail-access
+		// ports.
+		for _, err := range ensureListeners(cfg, limits) {
+			logs.Service.Error("listener not started", "error", err.Error())
+		}
+		logs.Service.Info("reload complete",
+			"domains", len(cfg.Domains), "tls_loaded", store.Loaded(),
+			"listeners", len(*liveListeners.Load()))
+		return nil
+	}
+
 	logs.Service.Info("ready", "hostname", cfg.Server.Hostname)
 	for {
 		select {
@@ -1027,37 +1164,17 @@ func runDaemon(cfgPath, pidfile, sockPath string) (err error) {
 				logs.Service.Error("listener not started", "error", err.Error())
 			}
 
+		case done := <-apiReload:
+			done <- reload("api")
+
 		case s := <-sigs:
 			switch s {
 			case syscall.SIGHUP:
-				logs.Service.Info("reload requested")
+				// logrotate sends SIGHUP too: reopen the files first.
 				if err := logs.Reopen(); err != nil {
 					logs.Service.Error("log reopen failed", "error", err.Error())
 				}
-				if err := mgr.Reload(); err != nil {
-					logs.Service.Error("config reload failed, keeping previous config", "error", err.Error())
-					continue
-				}
-				cfg := mgr.Get()
-				for _, w := range cfg.Warnings {
-					logs.Service.Warn("config warning", "warning", w)
-				}
-				for _, w := range store.Reload(tlsParams(cfg)) {
-					logs.Service.Warn("tls warning", "warning", w)
-				}
-				limits = newLimits(cfg)
-				updateAll(cfg, limits)
-				// Bring up listeners that became possible now that the
-				// certificate is loaded — the whole point of this fix,
-				// so `verta reload` after installing a certificate no
-				// longer needs a `verta restart` to open the mail-access
-				// ports.
-				for _, err := range ensureListeners(cfg, limits) {
-					logs.Service.Error("listener not started", "error", err.Error())
-				}
-				logs.Service.Info("reload complete",
-					"domains", len(cfg.Domains), "tls_loaded", store.Loaded(),
-					"listeners", len(*liveListeners.Load()))
+				reload("signal")
 
 			default: // SIGTERM, Interrupt
 				logs.Service.Info("shutdown requested", "signal", s.String())

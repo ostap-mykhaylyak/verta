@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"log/slog"
 	"net/http"
@@ -201,5 +202,31 @@ func TestAuthRateLimited(t *testing.T) {
 	}
 	if lastCode != http.StatusTooManyRequests {
 		t.Errorf("after 62 attempts code = %d, want 429", lastCode)
+	}
+}
+
+// Every authenticated call leaves an audit line naming the key by its
+// fingerprint, never by its value.
+func TestAPICallAudited(t *testing.T) {
+	s := testAPI(t)
+	var buf bytes.Buffer
+	s.log = slog.New(slog.NewJSONHandler(&buf, nil))
+
+	call(t, s, http.MethodGet, "/api/v1/reload", testKey) // 405: still audited
+
+	var rec map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &rec); err != nil {
+		t.Fatalf("want one JSON audit line: %v\n%s", err, buf.String())
+	}
+	if rec["event"] != "api_call" || rec["path"] != "/api/v1/reload" ||
+		rec["method"] != "GET" || rec["status"] != float64(http.StatusMethodNotAllowed) ||
+		rec["ip"] != "192.0.2.10" || rec["key_id"] != KeyID(testKey) {
+		t.Errorf("unexpected audit record: %v", rec)
+	}
+	if bytes.Contains(buf.Bytes(), []byte(testKey)) {
+		t.Error("the audit line must never contain the key itself")
+	}
+	if len(KeyID(testKey)) != 8 {
+		t.Errorf("key_id should be 8 hex digits: %q", KeyID(testKey))
 	}
 }

@@ -433,7 +433,7 @@ func (s *session) cmdStore(tag string, p *parser, uidMode bool) {
 				return
 			}
 			if err := s.mbox.SetFlags(m, next); err != nil {
-				s.srv.log.Error("store failed", "protocol", "imap",
+				s.log.Error("store failed", "protocol", "imap",
 					"user", s.user, "uid", m.UID, "error", err.Error())
 				continue
 			}
@@ -485,7 +485,7 @@ func (s *session) cmdCopyMove(tag string, p *parser, uidMode, move bool) {
 		msgs := s.selected(set, uidMode)
 		for _, m := range msgs {
 			if err := s.mbox.CopyTo(m, dst); err != nil {
-				s.srv.log.Error("copy failed", "protocol", "imap",
+				s.log.Error("copy failed", "protocol", "imap",
 					"user", s.user, "uid", m.UID, "error", err.Error())
 				s.out("%s NO %s failed", tag, name)
 				return

@@ -22,7 +22,7 @@ func TestNormalizeCommand(t *testing.T) {
 	// Flag commands: --form accepted and stripped, bare rejected.
 	for _, name := range []string{
 		"init", "purge", "status", "check-config", "version",
-		"hash-password", "generate-dkim", "audit", "security-check", "container-check",
+		"hash-password", "generate-dkim", "audit", "security-check", "container-check", "report",
 	} {
 		got, err := normalizeCommand("--" + name)
 		if err != nil || got != name {

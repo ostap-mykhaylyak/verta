@@ -156,6 +156,17 @@ reputation:
     day7: 2000
     full_per_day: 50000
 
+# Anomaly alerts, written to verta.log (they report, never block):
+# outbound_anomaly when a mailbox or domain sends far more than usual
+# in an hour, auth_new_network on a login from a network the account
+# has never used. See "Alerts" in the README.
+alerts:
+  enabled: true
+  file: /var/lib/verta/alerts.json
+  min_per_hour: 50
+  factor: 5
+  new_network: true
+
 # LXD/LXC deployment. From the outside verta must look installed on
 # the metal: the banner and every trace header carry server.hostname
 # and public_ip, never the container name or an address from the
@@ -258,3 +269,7 @@ api:
 
 log:
   dir: /var/log/verta
+  # Copy every line to a remote syslog collector, so the record
+  # survives a compromised server: udp://, tcp:// or tls://host:port.
+  # Use tls:// outside a private network. Needs a restart to change.
+  # forward: "tls://logs.example.org:6514"

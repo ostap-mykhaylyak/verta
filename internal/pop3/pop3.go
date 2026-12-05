@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ostap-mykhaylyak/verta/internal/logging"
 	"github.com/ostap-mykhaylyak/verta/internal/maildir"
 )
 
@@ -114,6 +115,7 @@ type session struct {
 	r    *bufio.Reader
 	w    *bufio.Writer
 	ip   string
+	log  *slog.Logger // the server log, tagged with this session's ID
 
 	tls   bool
 	user  string
@@ -132,6 +134,7 @@ func newSession(srv *Server, conn net.Conn) *session {
 		r:    bufio.NewReaderSize(conn, 1024),
 		w:    bufio.NewWriterSize(conn, 16*1024),
 		ip:   host,
+		log:  srv.log.With("session_id", logging.NewSessionID()),
 		tls:  srv.set.Load().ImplicitTLS,
 		del:  map[int]bool{},
 	}
@@ -240,7 +243,7 @@ func (s *session) cmdSTLS() (quit bool) {
 	tlsConn := stdtls.Server(s.conn, set.TLS)
 	s.conn.SetReadDeadline(time.Now().Add(time.Minute))
 	if err := tlsConn.Handshake(); err != nil {
-		s.srv.log.Warn("stls handshake failed",
+		s.log.Warn("stls handshake failed",
 			"event", "tls_error", "protocol", "pop3", "ip", s.ip, "error", err.Error())
 		return true
 	}
@@ -277,7 +280,7 @@ func (s *session) cmdPass(arg string) {
 	}
 	root, err := s.srv.backend.Authenticate(s.user, arg, s.ip)
 	if err != nil {
-		s.srv.log.Warn("authentication failed",
+		s.log.Warn("authentication failed",
 			"event", "auth_failed", "protocol", "pop3", "ip", s.ip,
 			"user", s.user, "action", "reject")
 		s.user = ""
@@ -292,7 +295,7 @@ func (s *session) cmdPass(arg string) {
 	// Freeze the view: POP3 message numbers must stay stable for the
 	// whole session, even if new mail arrives meanwhile.
 	s.root, s.mbox, s.msgs, s.authd = root, mb, mb.Messages(), true
-	s.srv.log.Info("authentication succeeded",
+	s.log.Info("authentication succeeded",
 		"event", "auth_ok", "protocol", "pop3", "ip", s.ip, "user", s.user)
 	s.ok("mailbox ready, %d messages (%d octets)", len(s.msgs), s.totalSize())
 }
@@ -509,19 +512,19 @@ func (s *session) cmdQuit() {
 			continue
 		}
 		if err := s.mbox.SetFlags(m, m.Flags.Add(maildir.FlagDeleted)); err != nil {
-			s.srv.log.Error("delete failed", "protocol", "pop3",
+			s.log.Error("delete failed", "protocol", "pop3",
 				"user", s.user, "error", err.Error())
 			continue
 		}
 		removed++
 	}
 	if _, err := s.mbox.Expunge(); err != nil {
-		s.srv.log.Error("expunge failed", "protocol", "pop3",
+		s.log.Error("expunge failed", "protocol", "pop3",
 			"user", s.user, "error", err.Error())
 		s.err("some messages were not removed")
 		return
 	}
-	s.srv.log.Info("messages deleted",
+	s.log.Info("messages deleted",
 		"event", "pop3_delete", "protocol", "pop3", "user", s.user, "count", removed)
 	s.ok("%s closing connection, %d messages deleted", s.set().Hostname, removed)
 }

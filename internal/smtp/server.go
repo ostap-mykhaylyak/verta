@@ -112,7 +112,7 @@ type Backend struct {
 	// Forward relays a copy to a remote address. forwardDomain is the
 	// local domain doing the forwarding, used to rewrite the envelope
 	// sender with SRS so the forward passes SPF at the destination.
-	Forward func(from, forwardDomain, rcpt string, msg []byte) error
+	Forward func(from, forwardDomain, rcpt string, msg []byte) (queueID string, err error)
 	// Postmaster returns the address behind a bare RCPT
 	// TO:<postmaster>, or "" when none is configured.
 	Postmaster func() string
@@ -121,8 +121,8 @@ type Backend struct {
 	// codes. Nil Authenticate disables AUTH entirely.
 	Authenticate func(email, password, ip string) error
 	// Enqueue stores an outbound message for a remote recipient
-	// (submission relay path).
-	Enqueue func(from, rcpt string, data []byte) error
+	// (submission relay path) and returns its queue ID.
+	Enqueue func(from, rcpt string, data []byte) (queueID string, err error)
 	// Screen runs the inbound authentication pipeline (SPF, DKIM,
 	// DMARC) on port 25. Nil disables screening. data is the raw
 	// message exactly as received, before any locally added header.
@@ -135,8 +135,9 @@ type Backend struct {
 	// refused. Nil disables the check.
 	MaySend func(user, domain string) (ok bool, reason string)
 	// Sent reports an accepted submission, so the reputation store
-	// can count it against the daily warm-up cap. Nil disables it.
-	Sent func(user, domain string)
+	// can count it against the daily warm-up cap. outbound is the number
+	// of envelopes it queued for remote delivery. Nil disables it.
+	Sent func(user, domain string, outbound int)
 }
 
 // Server accepts inbound SMTP connections.

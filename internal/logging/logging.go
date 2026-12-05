@@ -9,6 +9,8 @@
 package logging
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"io"
 	"log/slog"
 	"os"
@@ -66,10 +68,20 @@ type Logs struct {
 	Delivery *slog.Logger
 
 	files []*reopenFile
+	fwd   *Forwarder
+}
+
+// Options configures Open.
+type Options struct {
+	// Forward, when set, copies every line to a remote syslog
+	// collector: udp://host:port, tcp://host:port or tls://host:port.
+	Forward string
+	// Hostname is the HOSTNAME field of forwarded messages.
+	Hostname string
 }
 
 // Open creates dir if needed and opens the streams inside it.
-func Open(dir string) (*Logs, error) {
+func Open(dir string, opt Options) (*Logs, error) {
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return nil, err
 	}
@@ -82,11 +94,22 @@ func Open(dir string) (*Logs, error) {
 		svc.Close()
 		return nil, err
 	}
-	return &Logs{
-		Service:  slog.New(slog.NewJSONHandler(svc, nil)),
-		Delivery: slog.New(slog.NewJSONHandler(dlv, nil)),
-		files:    []*reopenFile{svc, dlv},
-	}, nil
+	l := &Logs{files: []*reopenFile{svc, dlv}}
+	var svcW, dlvW io.Writer = svc, dlv
+	if opt.Forward != "" {
+		fwd, err := NewForwarder(opt.Forward, opt.Hostname)
+		if err != nil {
+			svc.Close()
+			dlv.Close()
+			return nil, err
+		}
+		l.fwd = fwd
+		svcW = io.MultiWriter(svc, fwd.writer("service"))
+		dlvW = io.MultiWriter(dlv, fwd.writer("delivery"))
+	}
+	l.Service = slog.New(slog.NewJSONHandler(svcW, nil))
+	l.Delivery = slog.New(slog.NewJSONHandler(dlvW, nil))
+	return l, nil
 }
 
 // OpenWriter builds Logs on an arbitrary writer (tests, foreground):
@@ -108,8 +131,12 @@ func (l *Logs) Reopen() error {
 	return first
 }
 
-// Close closes every file stream.
+// Close stops forwarding (flushing what is queued) and closes every
+// file stream.
 func (l *Logs) Close() error {
+	if l.fwd != nil {
+		l.fwd.Close()
+	}
 	var first error
 	for _, f := range l.files {
 		if err := f.Close(); err != nil && first == nil {
@@ -117,4 +144,14 @@ func (l *Logs) Close() error {
 		}
 	}
 	return first
+}
+
+// NewSessionID returns a short random identifier for one client
+// connection. Every log line of that connection carries it as
+// session_id, so a whole SMTP, IMAP or POP3 conversation can be pulled
+// out of the log with one search.
+func NewSessionID() string {
+	var b [6]byte
+	rand.Read(b[:])
+	return hex.EncodeToString(b[:])
 }
