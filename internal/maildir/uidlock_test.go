@@ -22,7 +22,10 @@ func TestConcurrentRefreshKeepsUIDsConsistent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	const sessions, rounds = 8, 40
+	// A fixed amount of mail: the work stays bounded on a slow runner
+	// under -race (an open-ended delivery loop grew the mailbox until
+	// every Refresh crawled and the test timed out).
+	const sessions, messages = 8, 300
 	var (
 		mu    sync.Mutex
 		seen  = map[string]uint32{} // base name -> UID reported
@@ -45,18 +48,11 @@ func TestConcurrentRefreshKeepsUIDsConsistent(t *testing.T) {
 		}
 	}
 
-	stop := make(chan struct{})
-	var deliverers sync.WaitGroup
-	deliverers.Add(1)
+	delivered := make(chan struct{})
 	go func() { // incoming mail, every other one back-dated
-		defer deliverers.Done()
+		defer close(delivered)
 		old := time.Now().Add(-time.Hour)
-		for i := 0; ; i++ {
-			select {
-			case <-stop:
-				return
-			default:
-			}
+		for i := 0; i < messages; i++ {
 			p, err := Deliver(root, []byte("Subject: m\r\n\r\nbody"), -1, -1)
 			if err != nil {
 				t.Error(err)
@@ -78,18 +74,26 @@ func TestConcurrentRefreshKeepsUIDsConsistent(t *testing.T) {
 				t.Error(err)
 				return
 			}
-			for r := 0; r < rounds; r++ {
+			// Refresh while mail arrives, then once more after the last
+			// delivery.
+			for last := false; ; {
+				select {
+				case <-delivered:
+					last = true
+				default:
+				}
 				if err := mb.Refresh(); err != nil {
 					t.Error(err)
 					return
 				}
 				record(mb)
+				if last {
+					return
+				}
 			}
 		}()
 	}
 	wg.Wait()
-	close(stop)
-	deliverers.Wait()
 
 	final, err := OpenMailbox(root, Inbox)
 	if err != nil {
