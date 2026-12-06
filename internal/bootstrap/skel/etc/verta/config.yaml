@@ -161,7 +161,7 @@ reputation:
 # Anomaly alerts, written to verta.log (they report, never block):
 # outbound_anomaly when a mailbox or domain sends far more than usual
 # in an hour, auth_new_network on a login from a network the account
-# has never used. See "Alerts" in the README.
+# has never used. See docs/logging.md, "Alerts".
 alerts:
   enabled: true
   file: /var/lib/verta/alerts.json

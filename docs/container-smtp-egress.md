@@ -1,5 +1,7 @@
 # Outbound SMTP only from the mail container
 
+[← Documentation](README.md)
+
 When verta runs in a container next to other containers (websites,
 shops, panels), any of them can open connections to port 25 on the
 internet. A compromised WordPress, a forgotten plugin or a cron job
@@ -155,7 +157,7 @@ port, authenticated with a mailbox of the site's domain:
 
 The sender, both `MAIL FROM` and the `From` header, must be the
 authenticated mailbox itself, or an address granted to it with
-`send_as` (see "Authentication and submission" in the README). A site
+`send_as` (see [Authentication and submission](smtp.md#authentication-and-submission)). A site
 that sends as `noreply@` therefore needs either its own `noreply@`
 mailbox or `send_as: [noreply]` on the mailbox it logs in with; verta
 refuses anything else with `sender_mismatch`.

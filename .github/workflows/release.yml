@@ -62,7 +62,7 @@ jobs:
               -ldflags "-s -w -X main.version=${VERSION}" \
               -o "build/$bundle/verta" ./cmd/verta
             cp internal/bootstrap/verta.service "build/$bundle/"
-            cp README.md LICENSE "build/$bundle/"
+            cp -r README.md LICENSE docs "build/$bundle/"
             tar -czf "dist/$bundle.tar.gz" -C build "$bundle"
           done
           cd dist && sha256sum *.tar.gz > SHA256SUMS && cat SHA256SUMS
