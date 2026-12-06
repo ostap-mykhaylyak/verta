@@ -76,14 +76,23 @@ type Outcome struct {
 // outcome. Header parsing failures are non-fatal: a message whose
 // headers cannot be read simply matches no header condition.
 func Apply(rules []Rule, msg []byte) Outcome {
+	out, _ := Trace(rules, msg)
+	return out
+}
+
+// Trace is Apply that also reports which rules matched (0-based, in
+// order), for `verta --test-filter`.
+func Trace(rules []Rule, msg []byte) (Outcome, []int) {
 	h := parseHeader(msg)
 	size := int64(len(msg))
 	var out Outcome
+	var matched []int
 
-	for _, r := range rules {
+	for i, r := range rules {
 		if !r.matches(h, size) {
 			continue
 		}
+		matched = append(matched, i)
 		if r.Folder != "" {
 			out.Folder = r.Folder
 		}
@@ -106,7 +115,7 @@ func Apply(rules []Rule, msg []byte) Outcome {
 			break
 		}
 	}
-	return out
+	return out, matched
 }
 
 // matches reports whether every set condition of the rule is satisfied.

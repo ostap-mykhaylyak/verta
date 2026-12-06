@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ostap-mykhaylyak/verta/internal/blacklist"
 	"github.com/ostap-mykhaylyak/verta/internal/filter"
@@ -77,6 +78,8 @@ type Config struct {
 	throttleConfig pace.Config
 	// sources fingerprints the files this configuration was read from.
 	sources map[string]string
+	// candidate replaces one domain file's content (CheckDomainFile).
+	candidate *candidateFile
 }
 
 // Server holds global daemon settings.
@@ -123,6 +126,17 @@ type SMTP struct {
 	MaxSize int64 `yaml:"max_size"`
 	// MaxRecipients caps RCPT commands per message.
 	MaxRecipients int `yaml:"max_recipients"`
+	// RecipientDelimiter separates a mailbox from a free tag:
+	// mario+orders@ reaches mario. Default "+"; "" disables it.
+	RecipientDelimiter *string `yaml:"recipient_delimiter"`
+}
+
+// Delimiter returns the subaddress delimiter, "" when disabled.
+func (s SMTP) Delimiter() string {
+	if s.RecipientDelimiter == nil {
+		return "+"
+	}
+	return *s.RecipientDelimiter
 }
 
 // MailAuth configures the inbound authentication pipeline (SPF,
@@ -416,6 +430,11 @@ type Domain struct {
 	// QuotaBytes is the shared disk limit for all the domain's mailboxes,
 	// in bytes (0 = unlimited). Parsed from the domain file's `quota`.
 	QuotaBytes int64 `yaml:"-"`
+	// Retention is the domain's default folder retention (0 = keep).
+	Retention map[string]time.Duration `yaml:"-"`
+	// InternalOnly holds the aliases reachable only by authenticated
+	// users of this domain.
+	InternalOnly map[string]bool `yaml:"-"`
 }
 
 // DKIMSelectorFor returns the configured selector of a domain.
@@ -439,12 +458,9 @@ type Storage struct {
 	Home string `yaml:"home"`
 	// Maildir is the mailbox path; "{home}" expands to Home.
 	Maildir string `yaml:"maildir"`
-	// PasswordHash authenticates the bound account for submission
-	// (argon2id or bcrypt). Empty means the account cannot submit.
-	PasswordHash string `yaml:"password_hash"`
-	// SendAs lists the other addresses the bound account may send as
-	// (see User.SendAs).
-	SendAs Targets `yaml:"send_as"`
+	// Account holds the bound account's credentials and settings
+	// (password, app passwords, send_as, vacation, ...), as for a User.
+	Account `yaml:",inline"`
 }
 
 // HomeDir returns the account home directory, defaulting to
@@ -475,9 +491,6 @@ type User struct {
 	Email   string `yaml:"email"`
 	Type    string `yaml:"type"`
 	Maildir string `yaml:"maildir"`
-	// PasswordHash authenticates the user for submission (argon2id
-	// or bcrypt, never cleartext). Empty means no submission.
-	PasswordHash string `yaml:"password_hash"`
 	// ForwardTo sends a copy of every delivered message to these
 	// addresses (local or external). External targets go out through
 	// SRS + the relay queue.
@@ -493,11 +506,9 @@ type User struct {
 	// Quota is this mailbox's disk limit ("2G", "500M"; empty =
 	// unlimited). It applies on top of the domain quota.
 	Quota string `yaml:"quota"`
-	// SendAs lists the other addresses this user may send as, in the
-	// envelope and in the From header: "info@example.com", a bare local
-	// part ("info", same domain) or "@example.com" for the whole domain.
-	// Only hosted domains. The user's own address is always allowed.
-	SendAs Targets `yaml:"send_as"`
+	// Account holds the credentials and the per-account settings
+	// shared with the bound account of a system_user domain.
+	Account `yaml:",inline"`
 }
 
 // QuotaBytes parses the mailbox quota, returning 0 (unlimited) when it is
@@ -510,16 +521,8 @@ func (u User) QuotaBytes() int64 {
 // PasswordHashFor returns the stored hash for an address, across
 // virtual users and system_user domains.
 func (c *Config) PasswordHashFor(email string) (string, bool) {
-	for _, u := range c.Users {
-		if u.Email == email && u.PasswordHash != "" {
-			return u.PasswordHash, true
-		}
-	}
-	for _, d := range c.Domains {
-		if d.Storage.Type == StorageSystemUser && d.Storage.PasswordHash != "" &&
-			email == d.Storage.User+"@"+d.Name {
-			return d.Storage.PasswordHash, true
-		}
+	if a, ok := c.Account(email); ok && a.PasswordHash != "" {
+		return a.PasswordHash, true
 	}
 	return "", false
 }
@@ -530,6 +533,10 @@ type API struct {
 	Enabled bool     `yaml:"enabled"`
 	Address string   `yaml:"address"`
 	Keys    []string `yaml:"keys"`
+	// AllowWrites enables the endpoints that change accounts (create,
+	// delete, password, suspend, vacation, app passwords). Off by
+	// default: until it is turned on, a leaked key can only read.
+	AllowWrites bool `yaml:"allow_writes"`
 }
 
 // Log configures the JSON log output.
@@ -616,7 +623,9 @@ func defaults() *Config {
 }
 
 // Load reads, parses and validates the configuration at path.
-func Load(path string) (*Config, error) {
+func Load(path string) (*Config, error) { return load(path, nil) }
+
+func load(path string, candidate *candidateFile) (*Config, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -624,6 +633,7 @@ func Load(path string) (*Config, error) {
 	defer f.Close()
 
 	cfg := defaults()
+	cfg.candidate = candidate
 	dec := yaml.NewDecoder(f)
 	dec.KnownFields(true)
 	if err := dec.Decode(cfg); err != nil {
@@ -751,6 +761,9 @@ func (c *Config) validate() error {
 	}
 	if c.SMTP.MaxRecipients <= 0 {
 		return fmt.Errorf("smtp.max_recipients: must be positive")
+	}
+	if d := c.SMTP.Delimiter(); len(d) > 1 || strings.ContainsAny(d, "@ \t\"<>.") {
+		return fmt.Errorf("smtp.recipient_delimiter %q: must be one character, like + or -", d)
 	}
 
 	// --- auth ---
@@ -943,7 +956,7 @@ func (c *Config) validate() error {
 			return fmt.Errorf("user %s: password_hash: unknown format (argon2id or bcrypt required, never cleartext)", u.Email)
 		}
 	}
-	if err := c.validateSendAs(); err != nil {
+	if err := c.validateAccounts(); err != nil {
 		return err
 	}
 

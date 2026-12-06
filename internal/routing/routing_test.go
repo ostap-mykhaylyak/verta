@@ -156,3 +156,39 @@ func TestSRSBounceReturns(t *testing.T) {
 		t.Errorf("an SRS bounce must not land locally: %+v", locals(p))
 	}
 }
+
+func TestSubaddress(t *testing.T) {
+	cfg := &config.Config{
+		Domains: []config.Domain{{Name: "example.com",
+			Aliases:      map[string]config.Targets{"sales": {"mario"}, "a+b": {"lucia"}},
+			InternalOnly: map[string]bool{"sales": true}}},
+		Users: []config.User{
+			{Email: "mario@example.com", Maildir: "/m/mario"},
+			{Email: "lucia@example.com", Maildir: "/m/lucia"},
+		},
+	}
+	p := Resolve(cfg, "", "mario+orders@example.com")
+	if !p.Found || len(p.Local) != 1 || p.Local[0].Mailbox.Email != "mario@example.com" || p.Local[0].Tag != "orders" {
+		t.Errorf("mario+orders: %+v", p)
+	}
+	// Through an alias, the tag follows.
+	if p := Resolve(cfg, "", "sales+eu@example.com"); len(p.Local) != 1 || p.Local[0].Tag != "eu" {
+		t.Errorf("sales+eu: %+v", p)
+	}
+	// An exact address containing the delimiter wins over the split.
+	if p := Resolve(cfg, "", "a+b@example.com"); len(p.Local) != 1 || p.Local[0].Mailbox.Email != "lucia@example.com" {
+		t.Errorf("a+b: %+v", p)
+	}
+	if p := Resolve(cfg, "", "+x@example.com"); p.Found {
+		t.Errorf("+x: nothing before the delimiter, got %+v", p)
+	}
+	off := ""
+	cfg.SMTP.RecipientDelimiter = &off
+	if p := Resolve(cfg, "", "mario+orders@example.com"); p.Found {
+		t.Error("subaddressing off: mario+orders should be unknown")
+	}
+	cfg.SMTP.RecipientDelimiter = nil
+	if !InternalOnly(cfg, "Sales@example.com") || !InternalOnly(cfg, "sales+x@example.com") || InternalOnly(cfg, "mario@example.com") {
+		t.Error("internal-only detection")
+	}
+}

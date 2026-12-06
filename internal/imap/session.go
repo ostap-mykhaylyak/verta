@@ -47,6 +47,7 @@ type session struct {
 	root     string // account maildir
 	mbox     *maildir.Mailbox
 	readOnly bool
+	where    target // where the selected mailbox lives
 
 	// subscriptions are per-session only: verta does not persist a
 	// subscription list, so LSUB reports every existing mailbox.
@@ -113,7 +114,7 @@ func (s *session) readLiteral(n int) (string, error) {
 
 // capabilities lists what the server offers in the current state.
 func (s *session) capabilities() string {
-	caps := []string{"IMAP4rev1", "IDLE", "UIDPLUS", "MOVE", "NAMESPACE", "CHILDREN", "SPECIAL-USE"}
+	caps := []string{"IMAP4rev1", "IDLE", "UIDPLUS", "MOVE", "NAMESPACE", "CHILDREN", "SPECIAL-USE", "ACL"}
 	if s.srv.backend.Quota != nil {
 		caps = append(caps, "QUOTA")
 	}
@@ -218,8 +219,24 @@ func (s *session) dispatch(line string) (quit bool) {
 		// subscription list, so these succeed if the mailbox exists.
 		s.cmdSubscribe(tag, p)
 	case "NAMESPACE":
-		s.out(`* NAMESPACE (("" ".")) NIL NIL`)
-		s.out("%s OK NAMESPACE completed", tag)
+		s.requireAuth(tag, func() {
+			shared := "NIL"
+			if len(s.shares()) > 0 {
+				shared = `(("` + sharedPrefix + `." "."))`
+			}
+			s.out(`* NAMESPACE (("" ".")) NIL %s`, shared)
+			s.out("%s OK NAMESPACE completed", tag)
+		})
+	case "MYRIGHTS":
+		s.cmdMyRights(tag, p)
+	case "GETACL":
+		s.cmdGetACL(tag, p)
+	case "LISTRIGHTS":
+		s.cmdListRights(tag, p)
+	case "SETACL", "DELETEACL":
+		s.requireAuth(tag, func() {
+			s.out("%s NO [NOPERM] access rights are managed in the server configuration", tag)
+		})
 	case "CHECK":
 		s.requireSelected(tag, func() { s.out("%s OK CHECK completed", tag) })
 	case "CLOSE":
@@ -424,11 +441,6 @@ func (s *session) cmdAuthenticate(tag string, p *parser) {
 	}
 }
 
-// openMailbox loads a folder of the authenticated account.
-func (s *session) openMailbox(name string) (*maildir.Mailbox, error) {
-	return maildir.OpenMailbox(s.root, normalizeMailbox(name))
-}
-
 // normalizeMailbox maps the client's mailbox name onto a folder name.
 // INBOX is case-insensitive per RFC 3501; hierarchy uses '.'.
 func normalizeMailbox(name string) string {
@@ -446,12 +458,19 @@ func (s *session) cmdSelect(tag string, p *parser, examine bool) {
 			s.out("%s BAD %s needs a mailbox name", tag, map[bool]string{true: "EXAMINE", false: "SELECT"}[examine])
 			return
 		}
-		mb, err := s.openMailbox(nameTok.str)
-		if err != nil {
+		mb, t, ok := s.open(nameTok.str)
+		if !ok {
 			s.out("%s NO mailbox does not exist", tag)
 			return
 		}
-		s.mbox, s.readOnly, s.state = mb, examine, stateSelected
+		// A read-only share opens read-only whatever was asked.
+		examine = examine || t.readOnly
+		s.mbox, s.readOnly, s.where, s.state = mb, examine, t, stateSelected
+		if t.owner != "" {
+			s.log.Info("shared mailbox opened",
+				"event", "shared_open", "protocol", "imap", "ip", s.ip,
+				"user", s.user, "owner", t.owner, "folder", t.folder, "read_only", t.readOnly)
+		}
 
 		s.out("* %d EXISTS", mb.Count())
 		s.out("* %d RECENT", mb.Recent())
@@ -506,6 +525,11 @@ func (s *session) cmdList(tag, verb string, p *parser) {
 				// Sent/Drafts/Trash/Junk to them without guessing.
 				attrs := maildir.SpecialUse(f)
 				s.out(`* %s (%s) "." %s`, verb, attrs, quote(f))
+			}
+		}
+		for _, e := range s.sharedListing() {
+			if matchPattern(pattern, e.name) {
+				s.out(`* %s (%s) "." %s`, verb, e.attrs, quote(e.name))
 			}
 		}
 		s.out("%s OK %s completed", tag, verb)
@@ -571,8 +595,8 @@ func (s *session) cmdStatus(tag string, p *parser) {
 			s.out("%s BAD STATUS needs an item list", tag)
 			return
 		}
-		mb, err := s.openMailbox(nameTok.str)
-		if err != nil {
+		mb, _, ok := s.open(nameTok.str)
+		if !ok {
 			s.out("%s NO mailbox does not exist", tag)
 			return
 		}
@@ -603,7 +627,16 @@ func (s *session) cmdCreate(tag string, p *parser) {
 			s.out("%s BAD CREATE needs a mailbox name", tag)
 			return
 		}
-		if err := maildir.CreateFolder(s.root, normalizeMailbox(nameTok.str)); err != nil {
+		t, ok := s.resolve(nameTok.str)
+		if !ok || t.folder == maildir.Inbox {
+			s.out("%s NO invalid mailbox name", tag)
+			return
+		}
+		if t.readOnly {
+			s.out("%s NO [NOPERM] shared mailbox is read-only", tag)
+			return
+		}
+		if err := maildir.CreateFolder(t.root, t.folder); err != nil {
 			s.out("%s NO %v", tag, err)
 			return
 		}
@@ -618,7 +651,16 @@ func (s *session) cmdDelete(tag string, p *parser) {
 			s.out("%s BAD DELETE needs a mailbox name", tag)
 			return
 		}
-		if err := maildir.DeleteFolder(s.root, normalizeMailbox(nameTok.str)); err != nil {
+		t, ok := s.resolve(nameTok.str)
+		if !ok {
+			s.out("%s NO mailbox does not exist", tag)
+			return
+		}
+		if t.readOnly {
+			s.out("%s NO [NOPERM] shared mailbox is read-only", tag)
+			return
+		}
+		if err := maildir.DeleteFolder(t.root, t.folder); err != nil {
 			s.out("%s NO %v", tag, err)
 			return
 		}
@@ -633,7 +675,7 @@ func (s *session) cmdSubscribe(tag string, p *parser) {
 			s.out("%s BAD needs a mailbox name", tag)
 			return
 		}
-		if _, err := s.openMailbox(nameTok.str); err != nil {
+		if _, _, ok := s.open(nameTok.str); !ok {
 			s.out("%s NO mailbox does not exist", tag)
 			return
 		}
@@ -713,9 +755,13 @@ func (s *session) cmdAppend(tag string, p *parser) {
 			s.out("%s BAD APPEND needs message data", tag)
 			return
 		}
-		mb, err := s.openMailbox(nameTok.str)
-		if err != nil {
+		mb, t, ok := s.open(nameTok.str)
+		if !ok {
 			s.out("%s NO [TRYCREATE] mailbox does not exist", tag)
+			return
+		}
+		if t.readOnly {
+			s.out("%s NO [NOPERM] shared mailbox is read-only", tag)
 			return
 		}
 		m, err := mb.Append([]byte(data), flags, internal)
@@ -727,7 +773,7 @@ func (s *session) cmdAppend(tag string, p *parser) {
 		}
 		// If the appended-to mailbox is the selected one, the client
 		// must learn the new count.
-		if s.state == stateSelected && s.mbox.Folder() == mb.Folder() {
+		if s.state == stateSelected && s.mbox.Root() == mb.Root() && s.mbox.Folder() == mb.Folder() {
 			s.mbox.Refresh()
 			s.out("* %d EXISTS", s.mbox.Count())
 		}

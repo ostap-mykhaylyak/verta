@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/ostap-mykhaylyak/verta/internal/config"
+	"github.com/ostap-mykhaylyak/verta/internal/domainedit"
 	"github.com/ostap-mykhaylyak/verta/internal/ratelimit"
 	"github.com/ostap-mykhaylyak/verta/internal/reputation"
 )
@@ -41,6 +42,9 @@ type Deps struct {
 	Version string
 	// Started is the daemon start time, for uptime.
 	Started time.Time
+	// Editor changes accounts in the domain files (api.allow_writes).
+	// Nil: the write endpoints answer 403.
+	Editor *domainedit.Editor
 }
 
 // Server is the admin API.
@@ -71,6 +75,7 @@ func New(addr string, keys []string, deps Deps, log *slog.Logger) *Server {
 	mux.HandleFunc("/api/v1/users", s.auth(s.handleUsers))
 	mux.HandleFunc("/api/v1/reputation", s.auth(s.handleReputation))
 	mux.HandleFunc("/api/v1/reload", s.auth(s.handleReload))
+	s.registerWrites(mux)
 
 	s.http = &http.Server{
 		Addr:              addr,
@@ -119,7 +124,7 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 		}
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
-		next(rec, r)
+		next(rec, withKeyID(r, KeyID(key)))
 		s.log.Info("api call",
 			"event", "api_call", "ip", ip, "key_id", KeyID(key),
 			"method", r.Method, "path", r.URL.Path, "status", rec.status,
@@ -225,17 +230,13 @@ func (s *Server) handleDomains(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 	cfg := s.deps.Config()
-	type userInfo struct {
-		Email string `json:"email"`
-		Type  string `json:"type"`
-		// The password hash is never exposed, not even to an
-		// authenticated caller: the API has no reason to hand out
-		// material an offline cracker could work on.
-		CanSubmit bool `json:"can_submit"`
-	}
+	// The password hashes are never exposed, not even to an
+	// authenticated caller: the API has no reason to hand out material
+	// an offline cracker could work on.
 	out := make([]userInfo, 0, len(cfg.Users))
+	now := time.Now()
 	for _, u := range cfg.Users {
-		out = append(out, userInfo{Email: u.Email, Type: u.Type, CanSubmit: u.PasswordHash != ""})
+		out = append(out, describeUser(u, now))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"users": out})
 }

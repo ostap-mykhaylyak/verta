@@ -452,6 +452,19 @@ func (s *session) cmdRcpt(arg string) {
 		s.reply("550 5.1.1 no such user here")
 		return
 	}
+	// An internal-only list takes mail from the authenticated users of
+	// its own domain, never from port 25, where any sender can claim to
+	// be one of them.
+	if s.srv.backend.InternalOnly != nil && s.srv.backend.InternalOnly(addr) {
+		_, userDomain, _ := splitAddr(s.authed)
+		if set.Mode != ModeSubmission || s.authed == "" || userDomain != domain {
+			s.log.Warn("internal-only recipient refused",
+				"event", "internal_only", "protocol", "smtp", "ip", s.ip,
+				"from", s.from, "user", s.authed, "rcpt", addr, "action", "reject")
+			s.reply("550 5.7.1 this address accepts mail from its own domain only")
+			return
+		}
+	}
 	s.rcpts = append(s.rcpts, rcpt{addr: addr, domain: domain, plan: plan})
 	s.reply("250 2.1.5 OK")
 }
@@ -688,7 +701,13 @@ func (s *session) deliverPlan(r rcpt, spam bool, msg []byte) error {
 			}
 		}
 		folder := out.Folder
-		if spam || out.Junk {
+		if folder == "" && l.Tag != "" && s.srv.backend.PlusFolder != nil {
+			if f, ok := s.srv.backend.PlusFolder(l.Mailbox, l.Tag); ok {
+				folder = f
+			}
+		}
+		junk := spam || out.Junk
+		if junk {
 			folder = "Spam" // policy quarantine wins over a folder rule
 		}
 		if err := s.srv.backend.Store(l.Mailbox, s.from, folder, out.Seen, out.Flagged, msg); err != nil {
@@ -696,6 +715,9 @@ func (s *session) deliverPlan(r rcpt, spam bool, msg []byte) error {
 			continue
 		}
 		delivered = true
+		if s.srv.backend.AutoReply != nil {
+			s.srv.backend.AutoReply(l.Mailbox, r.addr, s.from, junk, msg)
+		}
 		// Filter-driven forwards are best effort: the local copy is
 		// already stored, and the relay queue persists and retries.
 		for _, f := range out.Forward {

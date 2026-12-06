@@ -78,6 +78,45 @@ users:
     # send_as: [info, sales@example.com]
     # keep_local: true
 
+    # One password per device or program, each revocable on its own and
+    # optionally limited to some protocols and to a last day. A login
+    # with one names it in the log (event auth_app_password). Create one
+    # with:  verta --generate-password
+    # app_passwords:
+    #   - name: phone
+    #     password_hash: "$argon2id$..."
+    #     protocols: [imap, smtp]      # smtp, imap, pop3; omit for all
+    #     expires: 2027-06-30          # last day it works; omit for never
+
+    # Suspend the account: no login and no sending, mail still arrives.
+    # The first thing to do when an outbound_anomaly points at it.
+    # disabled: true
+
+    # Out-of-office reply (RFC 3834): one reply per sender every `days`,
+    # never to bounces, lists, robots, spam or Bcc'd mail.
+    # vacation:
+    #   from: 2026-12-22             # first day (omit: from now)
+    #   until: 2027-01-06            # last day (omit: until removed)
+    #   subject: "Fuori ufficio"     # omit: "Auto: <original subject>"
+    #   days: 7
+    #   body: |
+    #     Sono fuori ufficio fino al 6 gennaio.
+    #     Per urgenze scrivete a info@example.com.
+
+    # Empty folders of old messages automatically (overrides the
+    # domain's retention below; "off" keeps a folder).
+    # retention: { Trash: 7d }
+
+    # admin+orders@ files into the folder "orders" when it exists (it is
+    # never created from an address).
+    # plus_folders: true
+
+    # Open this mailbox to other accounts over IMAP: they see it as
+    # Shared.<name>. Rights come from here only (SETACL is refused).
+    # share:
+    #   read_write: [mario, lucia@example.com]
+    #   read_only: [stagista]
+
     # Delivery filters, evaluated in order. Conditions (from/to/subject/
     # header/larger_than) are ANDed; the first matching rule with
     # stop: true ends evaluation.
@@ -101,6 +140,18 @@ users:
 #   info: admin@example.com
 #   sales: [admin@example.com, info@example.com]
 #   webmaster: someone@external.com
+
+# Aliases that accept mail only from this domain's own authenticated
+# users (port 587/465): a distribution list nobody outside can use to
+# reach everyone. From port 25 they answer 550.
+# internal_only: [staff, all]
+
+# Empty these folders of every mailbox of the domain once messages are
+# older than the age ("30d", "12h"). The age counts from when a message
+# arrived in the folder, so mail deleted today stays in Trash 30 days.
+# retention:
+#   Spam: 30d
+#   Trash: 30d
 
 # Catch-all: any address in this domain that matches neither a mailbox
 # nor an alias lands here. Leave unset to reject unknown addresses.

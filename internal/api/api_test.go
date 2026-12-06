@@ -22,7 +22,7 @@ func testAPI(t *testing.T) *Server {
 		Server:  config.Server{Hostname: "mail.example.com"},
 		Domains: []config.Domain{{Name: "example.com"}},
 		Users: []config.User{
-			{Email: "admin@example.com", Type: "virtual", PasswordHash: "$argon2id$secret"},
+			{Email: "admin@example.com", Type: "virtual", Account: config.Account{PasswordHash: "$argon2id$secret"}},
 			{Email: "info@example.com", Type: "virtual"},
 		},
 	}

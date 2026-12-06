@@ -85,15 +85,8 @@ func (c *Config) MaySendAs(user, addr string) bool {
 		}
 		return false
 	}
-	for _, u := range c.Users {
-		if u.Email == user {
-			return match(u.SendAs)
-		}
-	}
-	for _, d := range c.Domains {
-		if d.Storage.Type == StorageSystemUser && user == d.Storage.User+"@"+d.Name {
-			return match(d.Storage.SendAs)
-		}
+	if a, ok := c.Account(user); ok {
+		return match(a.SendAs)
 	}
 	return false
 }

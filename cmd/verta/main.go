@@ -24,8 +24,10 @@ import (
 	"bufio"
 	stdtls "crypto/tls"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -47,7 +49,9 @@ import (
 	"github.com/ostap-mykhaylyak/verta/internal/config"
 	"github.com/ostap-mykhaylyak/verta/internal/container"
 	"github.com/ostap-mykhaylyak/verta/internal/dkim"
+	"github.com/ostap-mykhaylyak/verta/internal/domainedit"
 	"github.com/ostap-mykhaylyak/verta/internal/egress"
+	"github.com/ostap-mykhaylyak/verta/internal/explain"
 	"github.com/ostap-mykhaylyak/verta/internal/imap"
 	"github.com/ostap-mykhaylyak/verta/internal/logging"
 	"github.com/ostap-mykhaylyak/verta/internal/mailauth"
@@ -61,6 +65,7 @@ import (
 	"github.com/ostap-mykhaylyak/verta/internal/ratelimit"
 	"github.com/ostap-mykhaylyak/verta/internal/report"
 	"github.com/ostap-mykhaylyak/verta/internal/reputation"
+	"github.com/ostap-mykhaylyak/verta/internal/retention"
 	"github.com/ostap-mykhaylyak/verta/internal/routing"
 	"github.com/ostap-mykhaylyak/verta/internal/smtp"
 	"github.com/ostap-mykhaylyak/verta/internal/srs"
@@ -68,6 +73,7 @@ import (
 	kstatus "github.com/ostap-mykhaylyak/verta/internal/status"
 	"github.com/ostap-mykhaylyak/verta/internal/storage"
 	ktls "github.com/ostap-mykhaylyak/verta/internal/tls"
+	"github.com/ostap-mykhaylyak/verta/internal/vacation"
 )
 
 // version is injected at build time via -ldflags "-X main.version=...".
@@ -227,6 +233,55 @@ func main() {
 		fmt.Printf("DKIM key generated for %s (selector %s).\n\nPublish this DNS record:\n\n%s. IN TXT %q\n",
 			domain, *selector, name, value)
 
+	case "explain", "test-filter":
+		fs := flag.NewFlagSet(cmd, flag.ExitOnError)
+		cfgPath := fs.String("config", paths.ConfigFile, "config file")
+		asJSON := fs.Bool("json", false, "machine-readable output")
+		from := fs.String("from", "", "envelope sender to assume (test-filter: checks the vacation rules)")
+		fs.Parse(args)
+		if fs.NArg() != 1 {
+			if cmd == "explain" {
+				fatalIf(fmt.Errorf("usage: verta --explain [--config f] [--json] <address>"))
+			}
+			fatalIf(fmt.Errorf("usage: verta --test-filter [--config f] [--from sender] [--json] <address> < message.eml"))
+		}
+		cfg, err := config.Load(*cfgPath)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "config error:", err)
+			os.Exit(1)
+		}
+		if cmd == "explain" {
+			rep := explain.Explain(cfg, fs.Arg(0), time.Now())
+			if *asJSON {
+				fatalIf(explain.JSON(os.Stdout, rep))
+				return
+			}
+			rep.Print(os.Stdout)
+			return
+		}
+		msg, err := io.ReadAll(io.LimitReader(os.Stdin, cfg.SMTP.MaxSize+1))
+		fatalIf(err)
+		if len(msg) == 0 {
+			fatalIf(fmt.Errorf("no message on stdin: verta --test-filter <address> < message.eml"))
+		}
+		rep, results := explain.TestFilter(cfg, fs.Arg(0), strings.ToLower(*from), msg, time.Now())
+		if *asJSON {
+			fatalIf(explain.JSON(os.Stdout, map[string]any{"address": rep, "mailboxes": results}))
+			return
+		}
+		fmt.Printf("%s (%s)\n", rep.Address, rep.Kind)
+		explain.PrintFilters(os.Stdout, results)
+
+	case "generate-password":
+		// A strong random password and its hash, for a new account or an
+		// app password: the password is shown once, the hash goes into
+		// the domain file.
+		pw, err := auth.RandomPassword()
+		fatalIf(err)
+		h, err := auth.HashArgon2id(pw)
+		fatalIf(err)
+		fmt.Printf("password:      %s\npassword_hash: %s\n", pw, h)
+
 	case "report":
 		fs := flag.NewFlagSet("report", flag.ExitOnError)
 		cfgPath := fs.String("config", paths.ConfigFile, "config file (for log.dir and the hostname)")
@@ -304,7 +359,7 @@ var flagCommands = map[string]bool{
 	"init": true, "purge": true, "status": true, "check-config": true,
 	"version": true, "hash-password": true, "generate-dkim": true,
 	"audit": true, "security-check": true, "container-check": true,
-	"report": true,
+	"report": true, "explain": true, "test-filter": true, "generate-password": true,
 }
 
 // normalizeCommand maps the word the user typed to its internal name,
@@ -348,6 +403,12 @@ Everything else (--flags):
   --status         show the running daemon's state (--json for machine)
   --check-config   validate the configuration and exit
   --hash-password  read a password from stdin, print its argon2id hash
+  --generate-password
+                   make a strong random password, print it with its hash
+  --explain        show what verta does with an address: routing, account,
+                   send_as, vacation, quota, limits, retention, sharing
+  --test-filter    run a message (stdin) through an address's filters
+                   without delivering it (--from sender checks vacation)
   --generate-dkim  create a domain's DKIM key, print the DNS record
   --version        print version and exit
   --report         summarize the logs: outbound, inbound, logins, alerts
@@ -441,9 +502,23 @@ func runDaemon(cfgPath, pidfile, sockPath string) (err error) {
 	started := time.Now()
 
 	// --- authentication (survives reloads: lookup reads mgr.Get()) ---
-	authr := auth.New(
-		func(email string) (string, bool) { return mgr.Get().PasswordHashFor(email) },
-		cfg.Auth.MaxFailures, time.Duration(cfg.Auth.LockoutMinutes)*time.Minute)
+	// The main password and the app passwords, each app password
+	// evaluated for the protocol and the day of the login.
+	authr := auth.NewAccounts(func(email, protocol string) (auth.Account, bool) {
+		a, ok := mgr.Get().Account(email)
+		if !ok {
+			return auth.Account{}, false
+		}
+		now := time.Now()
+		out := auth.Account{Hash: a.PasswordHash, Disabled: a.Disabled}
+		for _, p := range a.AppPasswords {
+			out.Apps = append(out.Apps, auth.App{
+				Name: p.Name, Hash: p.PasswordHash,
+				Allowed: p.Allows(protocol, now), Expired: p.Expired(now),
+			})
+		}
+		return out, true
+	}, cfg.Auth.MaxFailures, time.Duration(cfg.Auth.LockoutMinutes)*time.Minute)
 
 	dkimStore := dkim.NewStore(cfg.DKIM.Dir)
 
@@ -531,13 +606,30 @@ func runDaemon(cfgPath, pidfile, sockPath string) (err error) {
 			"min_per_hour", cfg.Alerts.MinPerHour, "factor", cfg.Alerts.Factor,
 			"new_network", cfg.Alerts.NewNetworkEnabled())
 	}
-	// authWatched wraps a credential check so every successful login is
-	// also seen by the new-network detector.
-	authWatched := func(protocol string, verify func(email, password, ip string) error) func(email, password, ip string) error {
+	// authWatched is the credential check of one protocol. A login
+	// with an app password names the credential in the log; a right
+	// password refused because the account is suspended, or the app
+	// password expired or is not allowed here, is logged with its
+	// reason; every successful login is seen by the new-network
+	// detector.
+	authWatched := func(protocol string) func(email, password, ip string) error {
 		return func(email, password, ip string) error {
-			err := verify(email, password, ip)
-			if err == nil && alerts != nil {
-				alerts.Login(strings.ToLower(email), ip, protocol)
+			user := strings.ToLower(strings.TrimSpace(email))
+			cred, err := authr.Login(email, password, ip, protocol)
+			switch {
+			case err == nil:
+				if cred != "" {
+					logs.Service.Info("app password used",
+						"event", "auth_app_password", "protocol", protocol, "ip", ip,
+						"user", user, "credential", cred)
+				}
+				if alerts != nil {
+					alerts.Login(user, ip, protocol)
+				}
+			case errors.Is(err, auth.ErrDisabled), errors.Is(err, auth.ErrExpired), errors.Is(err, auth.ErrProtocol):
+				logs.Service.Warn("login refused",
+					"event", "auth_refused", "protocol", protocol, "ip", ip,
+					"user", user, "credential", cred, "reason", err.Error(), "action", "reject")
 			}
 			return err
 		}
@@ -545,6 +637,13 @@ func runDaemon(cfgPath, pidfile, sockPath string) (err error) {
 	warmUp := func(cfg *config.Config) reputation.WarmUp {
 		w := cfg.Reputation.WarmUp
 		return reputation.WarmUp{Enabled: w.Enabled, Day1: w.Day1, Day7: w.Day7, Full: w.FullPerDay}
+	}
+
+	// --- out-of-office memory: who has had a reply, per absence ---
+	vac, err := vacation.Open(filepath.Join(paths.StateDir, "vacation.json"))
+	if err != nil {
+		logs.Service.Warn("vacation state not loaded, starting empty", "error", err.Error())
+		vac, _ = vacation.Open("")
 	}
 
 	// --- outbound queue + scheduler ---
@@ -616,6 +715,10 @@ func runDaemon(cfgPath, pidfile, sockPath string) (err error) {
 				logs.Service.Error("alert state save failed", "error", err.Error())
 			}
 		}
+		vac.Prune(maxVacationMemory, time.Now())
+		if err := vac.Save(); err != nil {
+			logs.Service.Error("vacation state save failed", "error", err.Error())
+		}
 	}
 	go func() {
 		t := time.NewTicker(5 * time.Minute)
@@ -634,6 +737,60 @@ func runDaemon(cfgPath, pidfile, sockPath string) (err error) {
 	// not re-walk the maildir on every message.
 	qm := quota.New(60 * time.Second)
 
+	// imapShared lists the mailboxes other accounts opened to user, with
+	// their maildir.
+	imapShared := func(user string) []imap.SharedBox {
+		cfg := mgr.Get()
+		var out []imap.SharedBox
+		for _, s := range cfg.SharedWith(user) {
+			if mb, ok := storage.Resolve(cfg, s.Owner); ok {
+				out = append(out, imap.SharedBox{Label: s.Label, Owner: s.Owner, Root: mb.Dir, ReadOnly: s.ReadOnly})
+			}
+		}
+		return out
+	}
+
+	// --- retention: Spam, Trash and whatever else the domain files ask
+	// for are emptied of old messages, hourly ---
+	purgeOld := func() {
+		cfg := mgr.Get()
+		for _, addr := range cfg.AccountAddresses() {
+			rules := cfg.RetentionFor(addr)
+			if len(rules) == 0 {
+				continue
+			}
+			mb, ok := storage.Resolve(cfg, addr)
+			if !ok {
+				continue
+			}
+			res, err := retention.Purge(mb.Dir, rules, time.Now())
+			if err != nil {
+				logs.Service.Error("retention purge failed",
+					"event", "retention_error", "mailbox", addr, "error", err.Error())
+				continue
+			}
+			for _, r := range res {
+				qm.Add(mb.Dir, -r.Bytes)
+				logs.Service.Info("old messages removed",
+					"event", "retention_purge", "mailbox", addr, "folder", r.Folder,
+					"removed", r.Removed, "bytes", r.Bytes)
+			}
+		}
+	}
+	go func() {
+		purgeOld()
+		t := time.NewTicker(time.Hour)
+		defer t.Stop()
+		for {
+			select {
+			case <-stateStop:
+				return
+			case <-t.C:
+				purgeOld()
+			}
+		}
+	}()
+
 	// imapQuota answers the IMAP QUOTA extension: a mailbox's usage and
 	// its effective limit (its own quota, else the domain's shared one).
 	imapQuota := func(user string) (used, limit int64) {
@@ -649,6 +806,69 @@ func runDaemon(cfgPath, pidfile, sockPath string) (err error) {
 			}
 		}
 		return used, limit
+	}
+
+	// --- out-of-office replies (RFC 3834) ---
+	autoReply := func(mb storage.Mailbox, rcpt, from string, spam bool, msg []byte) {
+		cfg := mgr.Get()
+		a, ok := cfg.Account(mb.Email)
+		now := time.Now()
+		if !ok || !a.Vacation.Active(now) {
+			return
+		}
+		v := a.Vacation
+		addrs := append([]string{mb.Email, rcpt}, a.SendAs...)
+		if why := vacation.Check(vacation.Message{
+			Mailbox: mb.Email, Addresses: addrs, EnvelopeFrom: from, Spam: spam, Raw: msg,
+		}); why != "" {
+			logs.Service.Debug("no vacation reply", "event", "vacation_skip",
+				"mailbox", mb.Email, "from", from, "reason", why)
+			return
+		}
+		// Keyed by the absence too: a new absence answers everyone again.
+		if !vac.Claim(mb.Email+"|"+v.From+"|"+v.Until, from, v.Interval(), now) {
+			return
+		}
+		reply := vacation.Build(cfg.Server.Hostname,
+			vacation.Reply{From: mb.Email, To: from, Subject: v.Subject, Body: v.Body}, msg, now)
+		_, domain, _ := storage.Split(mb.Email)
+		sel := cfg.DKIMSelectorFor(domain)
+		if signer, ok := dkimStore.Signer(domain, sel); ok {
+			if signed, err := dkim.Sign(reply, domain, sel, signer); err == nil {
+				reply = signed
+			}
+		}
+		// The reply has a null envelope sender, like a bounce: nobody
+		// answers it, and a failure to deliver it bounces nowhere.
+		var ids []string
+		var sendErr error
+		if _, senderDomain, ok := storage.Split(from); ok && cfg.HasDomain(senderDomain) {
+			p := routing.Resolve(cfg, cfg.Forwarding.SRSSecret, from)
+			for _, l := range p.Local {
+				full := append([]byte("Return-Path: <>\r\n"), reply...)
+				if _, err := maildir.Deliver(l.Mailbox.Dir, full, l.Mailbox.UID, l.Mailbox.GID); err != nil {
+					sendErr = err
+				}
+			}
+			for _, rem := range p.Remote {
+				id, err := q.Enqueue("", rem, reply)
+				if err != nil {
+					sendErr = err
+				}
+				ids = append(ids, id)
+			}
+		} else {
+			id, err := q.Enqueue("", from, reply)
+			sendErr = err
+			ids = append(ids, id)
+		}
+		if sendErr != nil {
+			logs.Service.Error("vacation reply failed",
+				"event", "vacation_error", "mailbox", mb.Email, "to", from, "error", sendErr.Error())
+			return
+		}
+		logs.Service.Info("vacation reply sent",
+			"event", "vacation_reply", "mailbox", mb.Email, "to", from, "queue_ids", ids)
 	}
 
 	backend := smtp.Backend{
@@ -708,7 +928,7 @@ func runDaemon(cfgPath, pidfile, sockPath string) (err error) {
 			}
 			return ""
 		},
-		Authenticate: authWatched("smtp", authr.Verify),
+		Authenticate: authWatched("smtp"),
 		Enqueue:      q.Enqueue,
 		Screen: func(ip, helo, from string, data []byte) smtp.ScreenResult {
 			cfg := mgr.Get()
@@ -783,6 +1003,9 @@ func runDaemon(cfgPath, pidfile, sockPath string) (err error) {
 		},
 		MaySendAs: func(user, addr string) bool { return mgr.Get().MaySendAs(user, addr) },
 		MaySend: func(user, domain string) (bool, string) {
+			if a, ok := mgr.Get().Account(user); ok && a.Disabled {
+				return false, "account suspended, contact your administrator"
+			}
 			if rep == nil {
 				return true, ""
 			}
@@ -797,6 +1020,23 @@ func runDaemon(cfgPath, pidfile, sockPath string) (err error) {
 			}
 			return true, ""
 		},
+		PlusFolder: func(mb storage.Mailbox, tag string) (string, bool) {
+			if a, ok := mgr.Get().Account(mb.Email); !ok || !a.PlusFolders {
+				return "", false
+			}
+			folders, err := maildir.Folders(mb.Dir)
+			if err != nil {
+				return "", false
+			}
+			for _, f := range folders {
+				if f != maildir.Inbox && strings.EqualFold(f, tag) {
+					return f, true
+				}
+			}
+			return "", false
+		},
+		InternalOnly: func(rcpt string) bool { return routing.InternalOnly(mgr.Get(), rcpt) },
+		AutoReply:    autoReply,
 		Sent: func(user, domain string, outbound int) {
 			if alerts != nil {
 				alerts.Sent(user, domain, outbound)
@@ -868,7 +1108,7 @@ func runDaemon(cfgPath, pidfile, sockPath string) (err error) {
 	// Mail access (IMAP and POP3) authenticates the same accounts as
 	// submission and resolves the mailbox through the same storage rules.
 	accessAuthFor := func(protocol string) func(email, password, ip string) (string, error) {
-		verify := authWatched(protocol, authr.Verify)
+		verify := authWatched(protocol)
 		return func(email, password, ip string) (string, error) {
 			if err := verify(email, password, ip); err != nil {
 				return "", err
@@ -963,7 +1203,12 @@ func runDaemon(cfgPath, pidfile, sockPath string) (err error) {
 				ln = stdtls.NewListener(ln, store.Config())
 			}
 			srv := imap.New(imapSettings(cfg, store, sp.implicit),
-				imap.Backend{Authenticate: accessAuthFor("imap"), Quota: imapQuota}, cfg.Server.Workers, logs.Service)
+				imap.Backend{
+					Authenticate: accessAuthFor("imap"),
+					Quota:        imapQuota,
+					Shared:       imapShared,
+					Members:      func(user string) ([]string, []string) { return mgr.Get().SharedMembers(user) },
+				}, cfg.Server.Workers, logs.Service)
 			go func(name string, srv *imap.Server, ln net.Listener) {
 				if err := srv.Serve(ln); err != nil {
 					logs.Service.Error("imap server failed", "protocol", name, "error", err.Error())
@@ -1022,6 +1267,7 @@ func runDaemon(cfgPath, pidfile, sockPath string) (err error) {
 					Reputation: rep,
 					Version:    version,
 					Started:    started,
+					Editor:     &domainedit.Editor{CfgPath: cfgPath, Config: mgr.Get, Reload: apiReloadFn},
 				}, logs.Service)
 				ln, err := net.Listen("tcp", cfg.API.Address)
 				if err != nil {
@@ -1201,6 +1447,10 @@ func runDaemon(cfgPath, pidfile, sockPath string) (err error) {
 		}
 	}
 }
+
+// maxVacationMemory is how long a vacation reply is remembered; no
+// interval can be longer than this (vacation.days is capped by it).
+const maxVacationMemory = 366 * 24 * time.Hour
 
 // limitSet holds the shared limiter instances: they live across
 // settings updates so quotas are not reset by a periodic refresh.

@@ -139,6 +139,18 @@ type Backend struct {
 	// and warm-up allowance. It returns a reason when sending is
 	// refused. Nil disables the check.
 	MaySend func(user, domain string) (ok bool, reason string)
+	// PlusFolder maps a subaddress tag (mario+orders@) onto an existing
+	// folder of the mailbox, when the mailbox files by tag. Nil: tags
+	// only reach INBOX.
+	PlusFolder func(mb storage.Mailbox, tag string) (folder string, ok bool)
+	// InternalOnly reports whether a recipient is an alias that only
+	// the authenticated users of its own domain may write to. Nil: none.
+	InternalOnly func(rcpt string) bool
+	// AutoReply is told about every message stored in a mailbox, so an
+	// out-of-office reply can be sent. rcpt is the address the message
+	// was sent to (an alias, a subaddress), from the envelope sender.
+	// Nil disables auto-replies.
+	AutoReply func(mb storage.Mailbox, rcpt, from string, spam bool, msg []byte)
 	// Sent reports an accepted submission, so the reputation store
 	// can count it against the daily warm-up cap. outbound is the number
 	// of envelopes it queued for remote delivery. Nil disables it.

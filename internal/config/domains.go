@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -39,6 +40,13 @@ type DomainFile struct {
 	// Quota is the shared disk limit for all the domain's mailboxes
 	// ("10G", "2000M"; empty = unlimited).
 	Quota string `yaml:"quota"`
+	// Retention empties folders of every mailbox of the domain: folder
+	// name -> maximum age ("30d"). A mailbox's own retention wins.
+	Retention map[string]string `yaml:"retention,omitempty"`
+	// InternalOnly lists aliases (local parts) that accept mail only
+	// from authenticated users of this same domain: a distribution
+	// list the outside world cannot use to reach everybody.
+	InternalOnly []string `yaml:"internal_only,omitempty"`
 
 	// path is where the file was read from, for error messages.
 	path string
@@ -75,10 +83,30 @@ func (c *Config) loadDomains(dir string) error {
 	sort.Strings(names)
 
 	seen := map[string]bool{}
+	if c.candidate != nil {
+		// A candidate for a file that does not exist yet still counts.
+		found := false
+		for _, n := range names {
+			found = found || n == c.candidate.name
+		}
+		if !found {
+			names = append(names, c.candidate.name)
+			sort.Strings(names)
+		}
+	}
+
 	for _, n := range names {
 		path := filepath.Join(dir, n)
-		df, err := loadDomainFile(path)
-		if err != nil {
+		var df *DomainFile
+		var err error
+		if c.candidate != nil && n == c.candidate.name {
+			// The file being changed must load: a broken candidate is an
+			// error here, not the warning that would silently take its
+			// domain offline.
+			if df, err = parseDomainFile(path, c.candidate.content); err != nil {
+				return err
+			}
+		} else if df, err = loadDomainFile(path); err != nil {
 			c.warnf("%v", err)
 			continue
 		}
@@ -99,7 +127,18 @@ func (c *Config) loadDomains(dir string) error {
 			}
 		}
 
+		retention, err := parseRetention(df.Retention)
+		if err != nil {
+			c.warnf("domain %s: %v, retention ignored", df.Name, err)
+		}
+		internal := map[string]bool{}
+		for _, a := range df.InternalOnly {
+			internal[toLower(strings.TrimSpace(a))] = true
+		}
+
 		c.Domains = append(c.Domains, Domain{
+			Retention:    retention,
+			InternalOnly: internal,
 			Name:         df.Name,
 			Storage:      df.Storage,
 			DKIMSelector: df.DKIMSelector,
@@ -115,14 +154,17 @@ func (c *Config) loadDomains(dir string) error {
 
 // loadDomainFile reads and validates one domain file.
 func loadDomainFile(path string) (*DomainFile, error) {
-	f, err := os.Open(path)
+	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	defer f.Close()
+	return parseDomainFile(path, b)
+}
 
+// parseDomainFile validates the content of one domain file.
+func parseDomainFile(path string, content []byte) (*DomainFile, error) {
 	var df DomainFile
-	dec := yaml.NewDecoder(f)
+	dec := yaml.NewDecoder(bytes.NewReader(content))
 	dec.KnownFields(true)
 	if err := dec.Decode(&df); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
@@ -165,4 +207,20 @@ func WriteDomainFile(dir string, df DomainFile) error {
 		return err
 	}
 	return os.WriteFile(path, b, 0o640)
+}
+
+// candidateFile is a domain file's proposed new content, checked by
+// CheckDomainFile before anything is written.
+type candidateFile struct {
+	name    string // base name, <domain>.yaml
+	content []byte
+}
+
+// CheckDomainFile loads the whole configuration as it would be with the
+// domain file name (a base name such as example.com.yaml) holding
+// content, and returns the error a reload would hit. Nothing is
+// written. Editors (the admin API) call it before replacing a file, so
+// a change can never take a domain offline or stop the next reload.
+func CheckDomainFile(cfgPath, name string, content []byte) (*Config, error) {
+	return load(cfgPath, &candidateFile{name: name, content: content})
 }

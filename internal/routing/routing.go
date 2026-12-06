@@ -31,6 +31,9 @@ const maxDepth = 10
 type Local struct {
 	Mailbox storage.Mailbox
 	Filters []filter.Rule
+	// Tag is the subaddress the mail was sent to (mario+orders@ gives
+	// "orders"), "" when none.
+	Tag string
 }
 
 // Plan is the full set of destinations for one recipient.
@@ -70,6 +73,7 @@ type resolver struct {
 	secret string
 	seen   map[string]bool
 	plan   Plan
+	tag    string // subaddress of the address being expanded
 }
 
 // resolve expands one address into the plan. domain is assumed already
@@ -96,7 +100,7 @@ func (r *resolver) resolve(local, domain string, depth int) {
 	if mb, ok := storage.Resolve(r.cfg, addr); ok {
 		u := findUser(r.cfg, addr)
 		if u == nil || u.KeepsLocalCopy() || len(u.ForwardTo) == 0 {
-			r.plan.Local = append(r.plan.Local, Local{Mailbox: mb, Filters: filtersOf(u)})
+			r.plan.Local = append(r.plan.Local, Local{Mailbox: mb, Filters: filtersOf(u), Tag: r.tag})
 		}
 		if u != nil {
 			for _, t := range u.ForwardTo {
@@ -120,6 +124,17 @@ func (r *resolver) resolve(local, domain string, depth int) {
 		if orig, ok := srs.Reverse(r.secret, addr); ok {
 			r.plan.Remote = append(r.plan.Remote, orig)
 		}
+		return
+	}
+
+	// A subaddress (mario+orders@): the part before the delimiter is the
+	// real address. Tried only after an exact match, so a mailbox or an
+	// alias that really contains the delimiter keeps working.
+	if base, tag, ok := Subaddress(local, r.cfg.SMTP.Delimiter()); ok {
+		saved := r.tag
+		r.tag = tag
+		r.resolve(base, domain, depth+1)
+		r.tag = saved
 		return
 	}
 
@@ -147,6 +162,38 @@ func (r *resolver) target(t, sameDomain string, depth int) {
 		local = strings.ToLower(local)
 	}
 	r.resolve(local, domain, depth)
+}
+
+// Subaddress splits "mario+orders" into "mario" and "orders" with the
+// given delimiter. ok is false when there is no delimiter, or nothing
+// before it.
+func Subaddress(local, delim string) (base, tag string, ok bool) {
+	if delim == "" {
+		return "", "", false
+	}
+	base, tag, ok = strings.Cut(local, delim)
+	if !ok || base == "" {
+		return "", "", false
+	}
+	return base, tag, true
+}
+
+// InternalOnly reports whether an address is an alias of its domain that
+// accepts mail only from the domain's own authenticated users.
+func InternalOnly(cfg *config.Config, email string) bool {
+	local, domain, ok := storage.Split(email)
+	if !ok {
+		return false
+	}
+	d := findDomain(cfg, domain)
+	if d == nil || len(d.InternalOnly) == 0 {
+		return false
+	}
+	local = strings.ToLower(local)
+	if base, _, ok := Subaddress(local, cfg.SMTP.Delimiter()); ok && !d.InternalOnly[local] {
+		local = base
+	}
+	return d.InternalOnly[local]
 }
 
 func findDomain(cfg *config.Config, name string) *config.Domain {

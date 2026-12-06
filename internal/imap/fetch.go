@@ -472,9 +472,13 @@ func (s *session) cmdCopyMove(tag string, p *parser, uidMode, move bool) {
 			s.out("%s BAD %s needs a destination", tag, name)
 			return
 		}
-		dst := normalizeMailbox(dstTok.str)
-		if _, err := maildir.OpenMailbox(s.root, dst); err != nil {
+		dst, dt, ok := s.open(dstTok.str)
+		if !ok {
 			s.out("%s NO [TRYCREATE] destination does not exist", tag)
+			return
+		}
+		if dt.readOnly {
+			s.out("%s NO [NOPERM] destination is read-only", tag)
 			return
 		}
 		if move && s.readOnly {
@@ -484,7 +488,11 @@ func (s *session) cmdCopyMove(tag string, p *parser, uidMode, move bool) {
 
 		msgs := s.selected(set, uidMode)
 		for _, m := range msgs {
-			if err := s.mbox.CopyTo(m, dst); err != nil {
+			data, err := m.Read()
+			if err == nil {
+				_, err = dst.Append(data, m.Flags, m.Internal)
+			}
+			if err != nil {
 				s.log.Error("copy failed", "protocol", "imap",
 					"user", s.user, "uid", m.UID, "error", err.Error())
 				s.out("%s NO %s failed", tag, name)

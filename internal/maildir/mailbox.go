@@ -584,3 +584,34 @@ func DeleteFolder(root, folder string) error {
 	}
 	return os.RemoveAll(dir)
 }
+
+// ValidFolder reports whether a folder name is safe to turn into a
+// directory under an account: no path separators, no "..", no control
+// characters. A name failing this could reach outside the account.
+func ValidFolder(f string) bool {
+	if f == "" || strings.ContainsAny(f, "/\\x00") || strings.Contains(f, "..") {
+		return false
+	}
+	for _, r := range f {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// FolderExists reports whether a folder of the account exists. INBOX
+// always does.
+func FolderExists(root, folder string) bool {
+	if folder == "" || strings.EqualFold(folder, Inbox) {
+		return true
+	}
+	if !ValidFolder(folder) {
+		return false
+	}
+	fi, err := os.Stat(folderDir(root, folder))
+	return err == nil && fi.IsDir()
+}
+
+// Root returns the account maildir this folder belongs to.
+func (mb *Mailbox) Root() string { return mb.root }

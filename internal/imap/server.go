@@ -29,6 +29,11 @@ type Backend struct {
 	// Quota reports a mailbox's current usage and its effective limit in
 	// bytes (limit 0 = unlimited). nil disables the QUOTA extension.
 	Quota func(user string) (used, limit int64)
+	// Shared lists the mailboxes other accounts opened to user (RFC 4314
+	// ACL, from the configuration). Nil: no shared mailboxes.
+	Shared func(user string) []SharedBox
+	// Members lists who else can open user's mailbox, for GETACL.
+	Members func(user string) (readWrite, readOnly []string)
 }
 
 // Server accepts IMAP connections.

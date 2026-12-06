@@ -20,6 +20,7 @@ servers, VPS and LXD/LXC containers.
 - [Domains and mailboxes](#domains-and-mailboxes)
 - [Aliases, forwarding and filters](#aliases-forwarding-and-filters)
 - [Disk quotas](#disk-quotas)
+- [Account settings](#account-settings)
 - [TLS certificates](#tls-certificates)
 - [SMTP](#smtp)
 - [Authentication and submission](#authentication-and-submission)
@@ -38,6 +39,7 @@ servers, VPS and LXD/LXC containers.
 - [Logging](#logging)
 - [Status](#status)
 - [Diagnostics](#diagnostics)
+- [Understanding the configuration](#understanding-the-configuration)
 - [Command reference](#command-reference)
 - [DNS records](#dns-records)
 - [Building](#building)
@@ -242,6 +244,10 @@ format is refused at load time. A mailbox without a `password_hash`
 can receive mail, but nobody can log in to it — which is exactly what
 you want for a catch-all or an alias target.
 
+For a new account or an app password, `verta --generate-password`
+prints a strong random password (four groups of five characters, easy
+to type on a phone) together with its hash.
+
 ---
 
 ## Aliases, forwarding and filters
@@ -438,6 +444,154 @@ client is refused (quotas are managed in the configuration).
 
 ---
 
+## Account settings
+
+Everything here is set per account, on a `users` entry or, for the bound
+account of a `system_user` domain, in its `storage` block, with the same
+keys. `verta --explain <address>` shows what is in effect for one
+address.
+
+### App passwords
+
+One password per device or program, each revocable without touching the
+others, optionally limited to some protocols and to a last day:
+
+```yaml
+users:
+  - email: mario@example.com
+    maildir: /var/mail/example.com/mario
+    password_hash: "$argon2id$..."      # the main password
+    app_passwords:
+      - name: phone
+        password_hash: "$argon2id$..."
+        protocols: [imap, smtp]          # smtp, imap, pop3; omit for all
+        expires: 2027-06-30              # last day it works; omit for never
+      - name: wordpress
+        password_hash: "$argon2id$..."
+        protocols: [smtp]
+```
+
+A stolen phone means deleting one entry and `verta reload`; the PC keeps
+working. A login with an app password is logged as `auth_app_password`
+with its `credential` name, so `auth_new_network` alerts can be traced
+to a device. The right password used outside its protocols or after its
+last day is refused and logged as `auth_refused` with the reason; it
+does not count towards the brute-force lockout.
+
+### Suspending an account
+
+```yaml
+    disabled: true
+```
+
+No login (SMTP, IMAP, POP3) and no sending, while mail keeps arriving:
+the action to take when `outbound_anomaly` points at an account. The
+password is still checked first, so a suspended account cannot be told
+apart from a wrong password by someone who does not know it. Sessions
+already open finish normally; new ones are refused.
+
+### Out-of-office replies
+
+```yaml
+    vacation:
+      from: 2026-12-22          # first day; omit to start now
+      until: 2027-01-06         # last day; omit to run until removed
+      subject: "Fuori ufficio"  # omit for "Auto: <original subject>"
+      days: 7                   # one reply per sender per week (default)
+      body: |
+        Sono fuori ufficio fino al 6 gennaio.
+        Per urgenze scrivete a info@example.com.
+```
+
+The rules of RFC 3834, which keep an auto-reply from becoming
+backscatter or a loop between two robots:
+
+- one reply per sender every `days`, remembered across restarts
+  (`/var/lib/verta/vacation.json`); a new absence answers everyone again;
+- never to a bounce, `MAILER-DAEMON`, `owner-`/`-request` list
+  addresses or `noreply` senders;
+- never to mail that is itself automatic (`Auto-Submitted`), comes from
+  a list (`List-Id`, `Precedence: bulk`) or was filed as spam;
+- only when the mailbox, the alias the mail came through, or one of its
+  `send_as` addresses is in `To` or `Cc`, so Bcc'd and list mail stay
+  quiet.
+
+The reply goes out from the mailbox with an empty envelope sender,
+`Auto-Submitted: auto-replied` and `In-Reply-To`, signed with the
+domain's DKIM key. Each one is logged as `vacation_reply`.
+
+### Subaddresses
+
+`mario+orders@example.com` reaches `mario@example.com`. An address that
+exists exactly (a mailbox or alias containing `+`) still wins, and
+aliases work too (`sales+eu@`). With `plus_folders: true` the message
+is filed into the folder named after the tag when that folder already
+exists; a folder is never created from an address, which a stranger
+chooses.
+
+```yaml
+smtp:
+  recipient_delimiter: "+"      # config.yaml; "" turns subaddressing off
+```
+
+### Automatic cleanup
+
+```yaml
+# domain file: every mailbox of the domain
+retention:
+  Spam: 30d
+  Trash: 30d
+
+# on one mailbox: overrides per folder; "off" keeps a folder
+users:
+  - email: mario@example.com
+    retention: { Trash: 7d, Spam: off }
+```
+
+Checked hourly. The age counts from when a message arrived in the
+folder (the later of its modification and change times), so mail
+deleted today stays in Trash for the whole period even if it is years
+old. Each purge is logged as `retention_purge` with the folder, the
+count and the bytes freed.
+
+### Internal-only lists
+
+```yaml
+# domain file
+aliases:
+  staff: [mario, lucia, anna]
+internal_only: [staff]
+```
+
+`staff@` accepts mail only from the authenticated users of its own
+domain, on the submission ports. From port 25 it answers `550`, whatever
+the sender claims to be, so a distribution list cannot become a way for
+spam to reach everyone. Refusals are logged as `internal_only`.
+
+### Shared mailboxes
+
+```yaml
+users:
+  - email: info@example.com
+    maildir: /var/mail/example.com/info
+    share:
+      read_write: [mario, lucia@example.com]
+      read_only: [stagista]
+```
+
+Mario and Lucia see the mailbox in their IMAP client under `Shared`:
+`Shared.info` is its INBOX, `Shared.info.Sent` its Sent folder. A
+read-write member can read, flag, delete, file and append; a read-only
+member can only read (even `\Seen` stays untouched). `info@` needs no
+password of its own. Opening a shared mailbox is logged as
+`shared_open`. The rights are the IMAP ACL ones (RFC 4314): `MYRIGHTS`,
+`GETACL` and `LISTRIGHTS` report them, `SETACL` and `DELETEACL` are
+refused, because who reads whose mail is decided in the domain file,
+where it is reviewed. Flags are shared by everyone who opens the
+mailbox.
+
+---
+
 ## TLS certificates
 
 Certificates are **wildcards issued on the configured domain**, in the
@@ -585,6 +739,12 @@ with their RFC 6154 special-use attributes (`\Sent`, `\Drafts`,
 `\Trash`, `\Junk` on Spam), so a client maps its own Sent/Drafts/
 Trash/Junk to them with no configuration. `\Junk` is the Spam folder,
 so the user's junk and the server's spam quarantine are one place.
+
+Folder names never leave the account: names with `/`, `\` or `..` are
+refused, and `SELECT` or `APPEND` on a folder that does not exist
+answers `NO` instead of creating it. The `ACL` extension and the
+`Shared` namespace are described under
+[Shared mailboxes](#shared-mailboxes).
 
 ---
 
@@ -1013,6 +1173,38 @@ GET  /api/v1/reputation   sender scores, worst first
 POST /api/v1/reload       re-read the configuration
 ```
 
+With `api.allow_writes: true` the API also changes accounts:
+
+```
+POST   /api/v1/users                          {"email", "password"?, "quota"?}
+DELETE /api/v1/users/{email}                  the mail on disk is kept
+PUT    /api/v1/users/{email}/password         {"password"?}
+POST   /api/v1/users/{email}/disable
+POST   /api/v1/users/{email}/enable
+PUT    /api/v1/users/{email}/vacation         {"from", "until", "subject", "body", "days"}
+DELETE /api/v1/users/{email}/vacation
+POST   /api/v1/users/{email}/app-passwords    {"name", "protocols"?, "expires"?}
+DELETE /api/v1/users/{email}/app-passwords/{name}
+```
+
+```sh
+curl -X POST -H "Authorization: Bearer $KEY" \
+  -d '{"name":"phone","protocols":["imap","smtp"]}' \
+  https://mail.example.com:8443/api/v1/users/mario@example.com/app-passwords
+```
+
+Writes are off by default, so a leaked key can only read until they are
+turned on. Passwords are hashed by verta; when none is given (a new
+account, a password reset, every app password) a strong one is
+generated and returned once in the response, never stored or logged in
+clear. Each change edits the domain file as a YAML tree, so comments
+and order survive (indentation becomes two spaces); it is checked with
+the whole configuration before anything is written, so a change can
+never take a domain offline or break the next reload (`422` with the
+reason); then the file is replaced atomically, keeping its owner and
+permissions, and the daemon reloads. Every change is logged as
+`account_change` with the action, the account and the `key_id`.
+
 ```sh
 curl -H "Authorization: Bearer $KEY" https://mail.example.com:8443/api/v1/status
 ```
@@ -1099,11 +1291,12 @@ Events carry a stable `event` field:
 | Area | Events |
 |---|---|
 | Mail flow | `message_in`, `message_submitted`, `message_out`, `defer`, `bounce`, `throttle` |
-| Policy | `relay_denied`, `sender_mismatch`, `policy_reject`, `policy_quarantine`, `spam_score`, `mail_auth`, `blacklist_hit`, `over_quota` |
+| Policy | `relay_denied`, `sender_mismatch`, `internal_only`, `policy_reject`, `policy_quarantine`, `spam_score`, `mail_auth`, `blacklist_hit`, `over_quota` |
 | Limits | `ratelimit`, `ratelimit_out`, `reputation_block` |
-| Authentication | `auth_ok`, `auth_failed`, `auth_locked`, `auth_new_network` |
+| Authentication | `auth_ok`, `auth_failed`, `auth_locked`, `auth_refused`, `auth_app_password`, `auth_new_network` |
+| Mailboxes | `vacation_reply`, `retention_purge`, `shared_open` |
 | Alerts | `outbound_anomaly` |
-| Administration | `config_loaded`, `config_reload`, `config_reload_failed`, `api_call`, `api_auth_failed`, `api_ratelimit` |
+| Administration | `config_loaded`, `config_reload`, `config_reload_failed`, `api_call`, `api_auth_failed`, `api_ratelimit`, `account_change` |
 
 ### Following one message
 
@@ -1166,6 +1359,10 @@ The state survives restarts. Thresholds change with `verta reload`.
 - `api_call`: every authenticated API request, with the method, path,
   status, client IP and `key_id`, the first 8 hex digits of the key's
   SHA-256. The key itself is never logged.
+- `account_change`: every account changed through the API, with the
+  `action` (create, delete, password, disable, enable, vacation_set,
+  vacation_off, app_password_add, app_password_revoke), the account and
+  the `key_id`.
 - `config_loaded` at start and `config_reload` on every reload, by
   signal or API, with a `fingerprint` of the configuration on disk and
   the `changed`, `added` and `removed` files, so "who changed what
@@ -1286,6 +1483,50 @@ they drop into monitoring as they are.
 
 ---
 
+## Understanding the configuration
+
+Rules stack up: mailbox, domain, global settings, aliases, catch-all.
+Two commands answer from the configuration on disk, without sending
+anything:
+
+```
+$ verta --explain mario@example.com
+mario@example.com
+  what it is     a mailbox
+  delivers to    mario@example.com  /var/mail/example.com/mario  (1 filters)
+  reached by     alias info@example.com
+  reached by     alias staff@example.com
+
+  account
+    state        active
+    password     set
+    app password phone  imap,smtp  until 2027-06-30
+    sends as     info@example.com
+    quota        2G (domain 10G)
+    send limit   500 msg/h, 1000 rcpt/h (global)
+    vacation     ACTIVE  2026-12-22 .. 2027-01-06  one reply per sender every 7 days
+    retention    Spam 30d
+    retention    Trash 7d
+    filter       1. if from "newsletter" -> folder "News"
+    can open     info@example.com as Shared.info (read-write)
+```
+
+```
+$ verta --test-filter --from noreply@shop.example mario@example.com < message.eml
+mario@example.com (mailbox)
+
+  mario@example.com
+    matched      1. if from "newsletter" -> folder "News"
+    result       folder News
+    vacation     no reply: robot_sender
+```
+
+`--test-filter` takes the address the message is sent to, so an alias
+shows every mailbox it fans out to; `--from` also checks whether the
+out-of-office reply would go out. Both accept `--json`.
+
+---
+
 ## Command reference
 
 The service verbs are bare words; every other action is a `--flag`, so
@@ -1307,6 +1548,11 @@ Everything else (--flags):
   verta --status [--json]         query the running daemon
   verta --check-config            validate and summarise, then exit
   verta --hash-password           read a password, print an argon2id hash
+  verta --generate-password       make a strong password, print it and its hash
+  verta --explain <address> [--json]
+                                  what verta does with an address
+  verta --test-filter <address> [--from s] [--json] < message.eml
+                                  run a message through the filters, no delivery
   verta --generate-dkim <domain>  create a signing key, print the DNS record
   verta --audit                   inspect the local config, no network
   verta --security-check [--host a] probe the live deployment
@@ -1370,7 +1616,9 @@ SPF/DKIM/DMARC, spam and virus filtering, blacklists, rate limiting,
 reputation with warm-up, the administrative API, container identity
 and the diagnostic commands. Recipient routing adds aliases,
 distribution lists, catch-all, forwarding with SRS, and per-mailbox
-delivery filters.
+delivery filters. Accounts have app passwords, suspension, out-of-office
+replies, subaddresses, folder retention, internal-only lists and shared
+mailboxes, and can be changed through the API.
 
 Deliberately not implemented yet: Prometheus metrics, ARC (RFC 8617),
 OAuth2, and Linux user authentication via PAM.

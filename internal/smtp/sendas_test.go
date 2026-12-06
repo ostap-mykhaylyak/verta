@@ -49,6 +49,12 @@ func (c *capture) all() []string {
 // final reply code of the transaction (MAIL FROM's when refused there).
 func submit(t *testing.T, addr, mailFrom, message string) string {
 	t.Helper()
+	return submitTo(t, addr, "friend@remote.org", mailFrom, message)
+}
+
+// submitTo is submit to a chosen recipient.
+func submitTo(t *testing.T, addr, rcpt, mailFrom, message string) string {
+	t.Helper()
 	c := dialTLS(t, addr)
 	c.expect("220")
 	c.send("EHLO client.test")
@@ -59,7 +65,7 @@ func submit(t *testing.T, addr, mailFrom, message string) string {
 	if r := c.expect(""); !strings.HasPrefix(r, "250") {
 		return r[:3]
 	}
-	c.send("RCPT TO:<friend@remote.org>")
+	c.send("RCPT TO:<" + rcpt + ">")
 	c.expect("250")
 	c.send("DATA")
 	c.expect("354")

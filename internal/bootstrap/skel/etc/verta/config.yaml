@@ -51,6 +51,8 @@ smtp:
   max_size: 26214400
   # Maximum recipients per message.
   max_recipients: 100
+  # mario+orders@ reaches mario (subaddressing). "" turns it off.
+  # recipient_delimiter: "+"
 
 # Inbound mail authentication on port 25: SPF (RFC 7208), DKIM
 # verification (RFC 6376), DMARC (RFC 7489). Every message gets an
@@ -266,6 +268,10 @@ api:
   enabled: false
   address: ":8443"
   keys: []
+  # Let the API change accounts (create, delete, password, disable,
+  # vacation, app passwords). The domain files are edited in place,
+  # keeping their comments, checked before writing, then reloaded.
+  # allow_writes: false
 
 log:
   dir: /var/log/verta

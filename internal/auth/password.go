@@ -94,3 +94,22 @@ func KnownHashFormat(hash string) bool {
 		strings.HasPrefix(hash, "$2b$") ||
 		strings.HasPrefix(hash, "$2y$")
 }
+
+// RandomPassword returns a strong password that is easy to type on a
+// phone: four groups of five lower-case letters and digits, without the
+// look-alikes 0/o and 1/l (about 98 bits).
+func RandomPassword() (string, error) {
+	const alphabet = "abcdefghijkmnpqrstuvwxyz23456789"
+	var buf [20]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	for i, c := range buf {
+		if i > 0 && i%5 == 0 {
+			b.WriteByte('-')
+		}
+		b.WriteByte(alphabet[int(c)%len(alphabet)])
+	}
+	return b.String(), nil
+}
